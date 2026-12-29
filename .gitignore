@@ -1,0 +1,27 @@
+# Common Lisp compiled artifacts
+*.fasl
+*.fas
+*.lx64fsl
+*.lx32fsl
+*.dx64fsl
+*.dx32fsl
+*.pfsl
+*.dfsl
+*.sparcf
+*.cfsl
+*.ufsl
+*.ufasl
+*.fsl
+*.o
+*.obj
+*.core
+*.image
+
+# Editor / OS junk
+*~
+\#*\#
+.\#*
+*.bak
+*.tmp
+.DS_Store
+Thumbs.db
