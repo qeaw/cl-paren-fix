@@ -4,4 +4,10 @@
   (:export #:scan
            #:balanced-p
            #:fix-text
-           #:fix-file))
+           #:fix-file
+           #:check-file
+           #:format-errors
+           #:check-and-fix
+           #:lisp-file-p
+           #:json-string
+           #:main))

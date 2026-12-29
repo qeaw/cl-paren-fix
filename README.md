@@ -125,6 +125,23 @@ Returns two values `(values fixed-text changes)`.
 Reads `path` (UTF-8), repairs it, and writes it back only when there is a change and
 `dry-run` is false. Returns `(values changed-p changes)`. With `:dry-run t` nothing is written.
 
+### Checking & editor-hook integration
+
+Since v0.2.0 the library also hosts the **paren checker and the editor-hook auto-repair
+layer** (previously a separate `tools/lisp-paren-check.lisp`), so checking and fixing share
+one versioned code base:
+
+- `check-file path` → `(values errors text)`; scans a file (line-normalized read).
+- `format-errors path text errors` → multi-line human-readable feedback (line:col + snippet).
+- `lisp-file-p path` → true for `.lisp / .asd / .lsp / .cl`.
+- `json-string json key` → extract a string field from a hook JSON payload.
+- `check-and-fix path` → `(values status body)` with `status` ∈ `:ok / :fixed / :fail`.
+  On a paren-only failure it repairs via `fix-text`, writes the file, re-checks, and returns
+  `:fixed` plus an `LISP-PAREN-AUTOFIXED` header, the edit list and a per-line `-/+` diff for
+  review. Refused / failed repairs keep or restore the original and return `:fail`.
+- `main` → CLI / hook entry (`--hook` reads a PostToolUse JSON on stdin; otherwise checks
+  FILE/DIR args). Non-`:ok` exits 2 with the feedback on stderr so editors/agents see the diff.
+
 ## How it works
 
 1. **Lexical scan** — a CL-aware state machine (normal / line-comment / nested block-comment /
