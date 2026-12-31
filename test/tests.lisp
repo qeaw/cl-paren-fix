@@ -23,6 +23,20 @@
 
 (defun %skeleton (text) (remove #\( (remove #\) text)))
 
+;;; 结构指纹：真括号事件相对「空白折叠骨架」的偏移序列。
+;;; 修复只增删括号 ⇒ 骨架不变，故指纹全等 = 结构还原（平衡门查不出「平衡但结构错」）。
+(defun %struct-key (text)
+  (multiple-value-bind (events lines nlines) (cl-paren-fix::%tokenize text)
+    (declare (ignore lines nlines))
+    (let ((mask (make-hash-table :test 'eql)) (n 0) (ws nil) (keys nil))
+      (dolist (e events) (setf (gethash (second e) mask) (first e)))
+      (loop for i from 0 below (length text) do
+        (let ((c (schar text i)) (k (gethash i mask)))
+          (cond (k (when ws (incf n) (setf ws nil)) (push (cons n k) keys))
+                ((member c '(#\Space #\Tab #\Newline #\Return)) (setf ws t))
+                (t (when ws (incf n) (setf ws nil)) (incf n)))))
+      (nreverse keys))))
+
 (defun %last-closer (text)
   (multiple-value-bind (events lines nlines) (cl-paren-fix::%tokenize text)
     (declare (ignore lines nlines))
@@ -122,6 +136,114 @@
                          (and (not (balanced-p broken)) (string= fixed text)
                               (balanced-p fixed) (string= (%skeleton fixed) (%skeleton text)))))))))))))
 
+(defun %midfile ()
+  (format t "~&--- 中段缺闭 / 缩进回退精确用例 ---~%")
+  ;; 2026-12-31 实证缺陷：lambda 未闭 → trades 被吸进 lambda 体。
+  ;; 旧策略把 ')' 补到 EOF（平衡但结构错）；缩进回退须补在缺陷处。
+  (%expect "中段 lambda 缺闭→补在缺陷处"
+           "(let* ((a 1)
+       (b (remove-if-not (lambda (r) (and (>= r a)
+                                          (< r 10))
+                         trades))
+       (c 2))
+  (list a b c))
+"
+           "(let* ((a 1)
+       (b (remove-if-not (lambda (r) (and (>= r a)
+                                          (< r 10)))
+                         trades))
+       (c 2))
+  (list a b c))
+")
+  (%expect "中段缺闭+后随顶层 defun→不得补到 EOF"
+           "(let* ((a 1)
+       (b (remove-if-not (lambda (r) (and (>= r a)
+                                          (< r 10))
+                         trades))
+       (c 2))
+  (list a b c))
+
+(defun g (y)
+  (+ y 1))
+"
+           "(let* ((a 1)
+       (b (remove-if-not (lambda (r) (and (>= r a)
+                                          (< r 10)))
+                         trades))
+       (c 2))
+  (list a b c))
+
+(defun g (y)
+  (+ y 1))
+")
+  ;; 同列对齐的绑定续行不是缩进回退边界：提前闭合会把 EOF 缺口就地吸收，
+  ;; 使 (b 2) 掉出 let*、(+ a b) 成孤儿顶层形式 → 双闸须退回纯顶层候选。
+  (%expect "同列对齐绑定续行+末尾缺闭→精确还原"
+           "(defun f (x)
+  (+ x 1))
+
+(let* ((a 1)
+      (b 2))
+  (+ a b)
+"
+           "(defun f (x)
+  (+ x 1))
+
+(let* ((a 1)
+      (b 2))
+  (+ a b))
+")
+  (%expect "lambda 实参续行缺尾闭→精确还原"
+           "(defun sort-by-first (xs)
+  (sort (copy-list xs)
+        (lambda (x y) (< (first x) (first y))))
+"
+           "(defun sort-by-first (xs)
+  (sort (copy-list xs)
+        (lambda (x y) (< (first x) (first y)))))
+")
+  (%expect "同列对齐绑定平衡不动"
+           "(let* ((a 1)
+      (b 2))
+  (+ a b))
+"
+           "(let* ((a 1)
+      (b 2))
+  (+ a b))
+"))
+
+(defun %mid-mutation ()
+  (format t "~&--- 中段闭括号变异（结构还原率 + 不得差于纯顶层策略）---~%")
+  (let ((files (append (directory (merge-pathnames "src/*.lisp" (asdf:system-source-directory :cl-paren-fix)))
+                       (directory (merge-pathnames "examples/*.lisp" (asdf:system-source-directory :cl-paren-fix)))))
+        (tot 0) (restored 0))
+    (dolist (f files)
+      (let* ((path (namestring f)) (name (file-namestring f)) (text (%read path)))
+        (when (balanced-p text)
+          (let* ((closers (loop for e in (cl-paren-fix::%tokenize text)
+                                when (eq (first e) :close) collect (second e)))
+                 (mids (butlast closers))
+                 (k (min 12 (length mids)))
+                 (key (%struct-key text)))
+            (loop for i from 0 below k
+                  for idx = (nth (floor (* i (length mids)) k) mids)
+                  do (let* ((broken (%del-at text idx))
+                            (fixed (fix-text broken)))
+                       (incf tot)
+                       (when (equal (%struct-key fixed) key) (incf restored))
+                       (multiple-value-bind (ev2 ln2 nl2) (cl-paren-fix::%tokenize broken)
+                         (declare (ignore nl2))
+                         (multiple-value-bind (bi bd) (cl-paren-fix::%repair ev2 ln2 (length ln2) :dedent nil)
+                           (let ((base-fixed (cl-paren-fix::%apply-edits broken bi bd)))
+                             (%ck (format nil "M 中段删闭 ~A@~D 平衡+骨架+不差于纯顶层" name idx)
+                                  (and (balanced-p fixed)
+                                       (string= (%skeleton fixed) (%skeleton text))
+                                       (or (not (string= base-fixed text))
+                                           (string= fixed text)))))))))))))
+    (let ((rate (* 100.0d0 (/ restored (max 1 tot)))))
+      (format t "~&中段变异 ~D 例：结构还原 ~D (~,1F%)~%" tot restored rate)
+      (%ck (format nil "中段结构还原率 >= 50%（实测 ~,1F%）" rate) (>= rate 50.0d0)))))
+
 (defun %check-hook ()
   (format t "~&--- 检查+自动修复钩子层 ---~%")
   (let ((tmp (merge-pathnames "cl-paren-fix-check-tmp.lisp" (uiop:temporary-directory))))
@@ -155,7 +277,9 @@
   (setf *pass* 0 *fail* 0)
   (format t "~&=== cl-paren-fix 回归测试 ===~%")
   (%synthetic)
+  (%midfile)
   (%corpus)
+  (%mid-mutation)
   (%check-hook)
   (format t "~&~%=== 汇总: ~D PASS / ~D FAIL ===~%" *pass* *fail*)
   (format t "~&~A~%" (if (zerop *fail*) "CL-PAREN-FIX-TEST-OK" "CL-PAREN-FIX-TEST-FAILED"))

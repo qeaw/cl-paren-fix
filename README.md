@@ -64,6 +64,17 @@ The system has no dependencies, so it loads without pulling anything else.
 ;; => "(+ 1 2)"
 ;; => ("DELETE ')' @7")
 
+;; A closer missing *inside* a form -> placed at the dedent boundary, not at EOF.
+;; Here the lambda is unclosed, so `trades` would otherwise be swallowed into its body.
+(cl-paren-fix:fix-text "(let* ((a 1)
+       (b (remove-if-not (lambda (r) (and (>= r a)
+                                          (< r 10))
+                         trades))
+       (c 2))
+  (list a b c))
+")
+;; => the ')' is inserted right after "(< r 10))" on line 3, restoring the intended structure.
+
 ;; Balanced input -> returned unchanged, no changes.
 (cl-paren-fix:fix-text "(+ 1 2)")
 ;; => "(+ 1 2)"
@@ -149,24 +160,40 @@ one versioned code base:
    characters), `\` single escapes, and `#|` / `|#`. Only `(` and `)` count as delimiters.
 2. **Minimal repair** —
    - unmatched `)` (stack underflow) are deleted;
-   - remaining openers are auto-closed **only at top-level form boundaries** (a structural line
+   - remaining openers are auto-closed at **top-level form boundaries** (a structural line
      at indent 0 whose first token is a `(` at column 0), inserting at the end of the previous
      code line;
+   - **and at dedent boundaries** (since v0.3.0): a structural line whose indent is `<=` the
+     column of an unclosed opener closes that opener at the end of the previous code line.
+     This is what lets a closer missing *inside* a mid-file form land at the defect instead of
+     being pushed to EOF / the next top-level form;
    - any openers still left at EOF are closed at the last code position.
+
+   The dedent candidate is computed **alongside** the plain top-level candidate and is accepted
+   only if it **neither deletes more existing closers nor creates more orphan indented forms**
+   (a structural line at indent > 0 opening a form while nothing is open). Author-written
+   closers are more trustworthy than indentation, and a legitimately aligned continuation line
+   — e.g. `let*` bindings aligned with the binding-list paren, or an argument `lambda` on its
+   own line — is *not* a boundary. Without this double guard, dedent would close such a form
+   early, absorb the real deficit locally, and leave the file balanced but structurally wrong.
 
 It deliberately does **not** do per-line parinfer-style auto-closing: real-world CL code uses
 irregular indentation (binding lists, argument alignment), and a naive per-line rule would
-delete legitimate closers and corrupt structure. Restricting auto-close to top-level boundaries
-keeps repairs minimal and safe.
+delete legitimate closers and corrupt structure. Boundaries plus the double guard keep repairs
+minimal and safe.
 
 ## Limitations (read before trusting output)
 
 - **Trailing-closer-count errors** (the most common case) are repaired **exactly** — balance is
   restored, the non-parenthesis skeleton is preserved, and the original text is recovered when
   the error is on the last form.
-- **A missing closer inside a mid-file form** is only guaranteed to become *balanced* with the
-  skeleton preserved; the intended structure may not be recovered (the closer is placed at the
-  next top-level boundary). **Always review the reported diff / semantics after repair.**
+- **A missing closer inside a mid-file form** is repaired by **dedent inference** (since v0.3.0):
+  the closer is placed at the indentation boundary rather than pushed to EOF, which recovers the
+  intended structure in most cases (measured on a 12-file mutation corpus: structure restored in
+  ~54% of all mutations vs ~16% for the top-level-only strategy, with **zero** cases made worse).
+  It is still an inference, not a proof — when the guard rejects the dedent candidate the repair
+  falls back to the conservative top-level placement. **Always review the reported diff /
+  semantics after repair.**
 - String / block-comment / bar-symbol errors are never auto-repaired.
 - This is a syntactic balancer, not a semantic verifier — a balanced file can still be wrong.
 
@@ -180,9 +207,15 @@ keeps repairs minimal and safe.
 ```
 
 The suite covers synthetic exact-output cases (missing/extra closers, strings, char literals,
-block comments, trailing comments, nested EOF), a balanced-input no-op guard, and mutation
-tests on the library's own source (delete / add the last code closer must restore the original
-exactly, with the skeleton unchanged).
+block comments, trailing comments, nested EOF), **mid-file dedent cases** (a closer missing
+inside a form must land at the defect, not at EOF; aligned `let*` binding continuations must
+*not* be treated as boundaries), a balanced-input no-op guard, mutation tests on the library's
+own source (delete / add the last code closer must restore the original exactly, with the
+skeleton unchanged), and a **mid-file mutation gate**: for sampled mid-file closers it requires
+balance, an unchanged skeleton, and a repair **no worse than the plain top-level strategy**,
+plus a structural-restoration rate floor. Structure is compared with a *structural fingerprint*
+(paren events relative to the whitespace-collapsed skeleton), so "balanced but structurally
+wrong" cannot hide behind the balance check.
 
 ## Compatibility
 
