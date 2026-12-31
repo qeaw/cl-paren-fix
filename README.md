@@ -80,6 +80,13 @@ The system has no dependencies, so it loads without pulling anything else.
 ;; => "(+ 1 2)"
 ;; => NIL
 
+;; Read-syntax layer (since v0.4.0): catches token-level errors the paren scanner
+;; cannot see. It never repairs — it reports for review.
+(cl-paren-fix:scan "(a . b . c)")        ; => NIL   (parens ARE balanced)
+(cl-paren-fix:scan-syntax "(a . b . c)") ; => ((:DOT . 7))
+(cl-paren-fix:scan-syntax "#1#")         ; => ((:LABEL . 0))  undefined #n= label
+(cl-paren-fix:scan-syntax "(1.5 foo.bar '(a . b))") ; => NIL  no false positives
+
 ;; Parens inside strings / char literals / block comments are ignored.
 (cl-paren-fix:balanced-p "(list #\\( #\\))")
 ;; => T
@@ -117,7 +124,29 @@ balanced. `index` is a 0-based character offset. `kind` is one of:
 
 ### `balanced-p text`
 
-Boolean — true when `scan` finds no errors.
+Boolean — true when `scan` finds no errors. **Unchanged by the read-syntax layer**: a file
+with a dot-context error is still "balanced" as far as `scan` / `balanced-p` / `fix-text`
+are concerned.
+
+### `scan-syntax text`
+
+Returns a list of **read-syntax** errors `((kind . index) ...)`; `NIL` when clean.
+Complementary to `scan`, not a replacement:
+
+| kind     | meaning                                                                    |
+|----------|----------------------------------------------------------------------------|
+| `:dot`   | illegal dot context — a lone top-level `.`, two dots in one list, no element before the dot, no element (or more than one) after it, or a dotted pair inside `#(...)` |
+| `:label` | `#n#` references a label never defined by `#n=` in the same top-level form   |
+
+Like `scan`, this is a **pure lexical pass**: it never calls the host reader and never
+touches `*readtable*`, `*package*`, `*features*` or `*read-eval*`. Consequently it is
+deterministic, immune to read-macro pollution in a live image, produces the **full** error
+list (the host reader stops at the first error), and cannot raise false positives merely
+because some package happens not to be loaded. It reports at most one `:dot` per broken
+list, so cascading symptoms don't bury the actual defect.
+
+It does **not** check form syntax (`defun` / `if` / `let` / `setq` / `loop` / `format`
+argument shape) — that is the compiler's job, not the reader's.
 
 ### `fix-text text`
 
@@ -143,13 +172,20 @@ layer** (previously a separate `tools/lisp-paren-check.lisp`), so checking and f
 one versioned code base:
 
 - `check-file path` → `(values errors text)`; scans a file (line-normalized read).
-- `format-errors path text errors` → multi-line human-readable feedback (line:col + snippet).
+  Since v0.4.0 `errors` combines **both** layers: paren/string/comment closure (`scan`)
+  and read syntax (`scan-syntax`).
+- `format-errors path text errors &optional header` → multi-line human-readable feedback
+  (line:col + snippet). `header` defaults to `"LISP-PAREN-FAIL"`; the syntax layer uses
+  `"LISP-SYNTAX-FAIL"`.
 - `lisp-file-p path` → true for `.lisp / .asd / .lsp / .cl`.
 - `json-string json key` → extract a string field from a hook JSON payload.
 - `check-and-fix path` → `(values status body)` with `status` ∈ `:ok / :fixed / :fail`.
   On a paren-only failure it repairs via `fix-text`, writes the file, re-checks, and returns
   `:fixed` plus an `LISP-PAREN-AUTOFIXED` header, the edit list and a per-line `-/+` diff for
   review. Refused / failed repairs keep or restore the original and return `:fail`.
+  **Read-syntax errors (`:dot` / `:label`) are never auto-repaired** — same policy as
+  string / block-comment errors: report `LISP-SYNTAX-FAIL` and return `:fail`, leaving the
+  file byte-for-byte untouched. The paren repair path itself is unchanged.
 - `main` → CLI / hook entry (`--hook` reads a PostToolUse JSON on stdin; otherwise checks
   FILE/DIR args). Non-`:ok` exits 2 with the feedback on stderr so editors/agents see the diff.
 
@@ -182,6 +218,24 @@ irregular indentation (binding lists, argument alignment), and a naive per-line 
 delete legitimate closers and corrupt structure. Boundaries plus the double guard keep repairs
 minimal and safe.
 
+### The read-syntax layer (since v0.4.0)
+
+`%scan` already implements the reader's *lexer* — strings, line comments, nested block
+comments, `#\` character literals, `|bar|` symbols, single escapes. What it deliberately
+lacked was *token* validation. `scan-syntax` reuses the same state machine and adds a
+per-list element counter plus a dot state, and recognises `#n=` / `#n#` dispatch. That is
+enough to catch the read-syntax errors a balance check is blind to, without invoking the
+host reader at all.
+
+Reusing the host `cl:read` instead was measured and rejected as the default gate: it needs a
+five-variable sandbox (`*read-eval*`, `*readtable*`, `*read-base*`,
+`*read-default-float-format*`, a throwaway `*package*`), it stops at the **first** error, it
+silently skips unselected `#+` / `#-` branches, and it raises **false positives whenever a
+referenced package is not loaded** — the same `l2replay.lisp` reads clean in a fully-loaded
+SBCL image but fails with "cannot find package L2REPLAY-PS" in a bare LispWorks batch image.
+A deterministic lexical pass has none of those problems. `*read-suppress* t` is not a
+shortcut either: it silently accepts `(a . b . c)`, bad character names and missing packages.
+
 ## Limitations (read before trusting output)
 
 - **Trailing-closer-count errors** (the most common case) are repaired **exactly** — balance is
@@ -195,6 +249,15 @@ minimal and safe.
   falls back to the conservative top-level placement. **Always review the reported diff /
   semantics after repair.**
 - String / block-comment / bar-symbol errors are never auto-repaired.
+- **Read-syntax coverage is partial by design.** `scan-syntax` checks dot context and
+  `#n=` / `#n#` labels only. It does **not** check package existence, `#+` / `#-` feature
+  conditionals, `#S` structure syntax, `#nA` array rank/dimensions, character-name validity,
+  number syntax (`#b102`, `#xZZ`, `1/0`, `#c(1 2 3)`), or circular-structure resolution —
+  those either depend on ambient environment state or are low-frequency. `#nA(...)` is
+  treated as an ordinary list. Form syntax (special-operator argument counts, binding shape,
+  `lambda-list` legality, `loop` clauses, `format` control strings) is out of scope entirely:
+  the reader cannot see it, and SBCL's `compile` reports such errors into a compilation unit
+  without re-signalling them, so a compile-based gate needs implementation-specific plumbing.
 - This is a syntactic balancer, not a semantic verifier — a balanced file can still be wrong.
 
 ## Running tests
@@ -216,6 +279,16 @@ balance, an unchanged skeleton, and a repair **no worse than the plain top-level
 plus a structural-restoration rate floor. Structure is compared with a *structural fingerprint*
 (paren events relative to the whitespace-collapsed skeleton), so "balanced but structurally
 wrong" cannot hide behind the balance check.
+
+Since v0.4.0 the suite also covers the **read-syntax layer**: illegal dot contexts (lone dot,
+two dots, missing left/right element, extra element after the dot, dotted vector) must be
+reported; legal dotted pairs, floats (`1.5`, `.5`), symbols containing dots (`foo.bar`), the
+two-dot symbol `..`, dots inside strings / comments / character literals / bar symbols, `#.`,
+quote and backquote prefixes must **not** be flagged; label definition/reference scoping is
+checked including cross-top-level-form invalidation. It also asserts the **architecture
+constraint** that the new layer leaves `scan` / `balanced-p` / `fix-text` semantics untouched,
+that every library source file is free of read-syntax errors, and that `check-and-fix` refuses
+to repair a read-syntax error while leaving the file unchanged.
 
 ## Compatibility
 

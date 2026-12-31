@@ -31,13 +31,15 @@
     (:unclosed "未闭合的 '('（到文件末尾仍未关闭，最内层在前）")
     (:string "字符串未闭合（缺少收尾双引号）")
     (:block "块注释 #| 未闭合（缺少 |#）")
-    (:bar "竖线符号 | 未闭合")))
+    (:bar "竖线符号 | 未闭合")
+    (:dot "点上下文非法（孤立点 / 一层多点 / 点前无元素 / 点后无元素或多于一个元素）")
+    (:label "#n# 引用了未定义的 #n= 标签（标签作用域限于同一顶层形式）")))
 
-(defun format-errors (path text errors)
-  "把扫描错误格式化为多行反馈文本（含行:列与代码片段）。"
+(defun format-errors (path text errors &optional (header "LISP-PAREN-FAIL"))
+  "把扫描错误格式化为多行反馈文本（含行:列与代码片段）。header 可指定首行标记。"
   (let ((starts (%line-starts text)))
     (with-output-to-string (o)
-      (format o "LISP-PAREN-FAIL ~a~%" path)
+      (format o "~a ~a~%" header path)
       (dolist (e errors)
         (multiple-value-bind (ln col) (%line-col starts (cdr e))
           (format o "  ~a @ ~d:~d  | ~a~%" (%kind-zh (car e)) ln col (%snippet text starts ln)))))))
@@ -103,43 +105,54 @@
     (nreverse paths)))
 
 (defun check-file (path)
-  "读文件（行规范化）扫描，返回 (values errors text)。"
+  "读文件（行规范化）扫描，返回 (values errors text)。
+errors 含两层：括号/字符串/注释闭合（%scan）+ 读语法（%scan-syntax）。"
   (let ((text (%read-normalized path)))
-    (values (%scan text) text)))
+    (values (append (%scan text) (%scan-syntax text)) text)))
 
 (defun check-and-fix (path)
   "返回 (values status body)。status: :ok / :fixed / :fail；body 为反馈文本（:ok 时 NIL）。
 检查失败且仅括号错误时调 fix-text 自动修复写盘→复查；复查通过回 :fixed + diff 供审查；
-拒修/修复失败/复查失败均保留或还原原文回 :fail。"
+拒修/修复失败/复查失败均保留或还原原文回 :fail。
+读语法错（:dot/:label）与字符串/块注释同策略：只报告、不自动修复，一律 :fail。"
   (let* ((orig (%read-text path))
-         (errors (%scan orig)))
-    (if (null errors)
-        (values :ok nil)
-        (let ((base (concatenate 'string (format-errors path orig errors)
-                                 "请修复括弧/字符串/注释闭合后重试。" '(#\Newline))))
-          (multiple-value-bind (fixed changes) (fix-text orig)
-            (cond
-              ((or (null changes)
-                   (some (lambda (c) (or (search "SKIP" c) (search "FAIL" c))) changes))
-               (values :fail (concatenate 'string base
-                                          "（自动修复拒修/失败，保留原文。）" '(#\Newline))))
-              ((%scan fixed)
-               (values :fail (concatenate 'string base
-                                          "（自动修复后仍不平衡，保留原文。）" '(#\Newline))))
-              (t
-               (%write-exact path fixed)
-               (if (%scan (%read-text path))
-                   (progn (%write-exact path orig)
-                          (values :fail (concatenate 'string base
-                                                     "（写盘复查失败，已还原原文。）" '(#\Newline))))
-                   (values :fixed
-                           (with-output-to-string (o)
-                             (format o "LISP-PAREN-AUTOFIXED ~a~%" path)
-                             (format o "  检查失败→cl-paren-fix 自动修复已写盘→复查通过（括弧已平衡）。~%")
-                             (format o "  编辑: ~{~a~^; ~}~%" changes)
-                             (format o "  diff（仅括号增删）:~%")
-                             (write-string (%diff-lines orig fixed) o)
-                             (format o "  请审查 diff 的语义意图；中段缺闭括号只保证平衡，结构不符预期请手动调整。~%")))))))))))
+         (errors (%scan orig))
+         (syntax (%scan-syntax orig)))
+    (cond
+      ((and (null errors) (null syntax)) (values :ok nil))
+      (syntax
+       (values :fail
+               (concatenate 'string
+                            (format-errors path orig syntax "LISP-SYNTAX-FAIL")
+                            (if errors (format-errors path orig errors) "")
+                            "读语法错误不自动修复（无法安全推断意图），请手动修正后重试。"
+                            '(#\Newline))))
+      (t
+       (let ((base (concatenate 'string (format-errors path orig errors)
+                                "请修复括弧/字符串/注释闭合后重试。" '(#\Newline))))
+         (multiple-value-bind (fixed changes) (fix-text orig)
+           (cond
+             ((or (null changes)
+                  (some (lambda (c) (or (search "SKIP" c) (search "FAIL" c))) changes))
+              (values :fail (concatenate 'string base
+                                         "（自动修复拒修/失败，保留原文。）" '(#\Newline))))
+             ((%scan fixed)
+              (values :fail (concatenate 'string base
+                                         "（自动修复后仍不平衡，保留原文。）" '(#\Newline))))
+             (t
+              (%write-exact path fixed)
+              (if (%scan (%read-text path))
+                  (progn (%write-exact path orig)
+                         (values :fail (concatenate 'string base
+                                                    "（写盘复查失败，已还原原文。）" '(#\Newline))))
+                  (values :fixed
+                          (with-output-to-string (o)
+                            (format o "LISP-PAREN-AUTOFIXED ~a~%" path)
+                            (format o "  检查失败→cl-paren-fix 自动修复已写盘→复查通过（括弧已平衡）。~%")
+                            (format o "  编辑: ~{~a~^; ~}~%" changes)
+                            (format o "  diff（仅括号增删）:~%")
+                            (write-string (%diff-lines orig fixed) o)
+                            (format o "  请审查 diff 的语义意图；中段缺闭括号只保证平衡，结构不符预期请手动调整。~%"))))))))))))
 
 (defun json-string (json key)
   "从 JSON 文本里抽取 \"key\" 对应的字符串值（仅处理单字段，含基本转义）。"

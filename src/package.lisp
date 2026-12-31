@@ -2,6 +2,7 @@
 (defpackage #:cl-paren-fix
   (:use #:cl)
   (:export #:scan
+           #:scan-syntax
            #:balanced-p
            #:fix-text
            #:fix-file

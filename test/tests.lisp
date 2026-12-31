@@ -2,7 +2,7 @@
 ;;;; 或经 ASDF: (asdf:test-system :cl-paren-fix)。无顶层 quit（热重载安全）。
 (defpackage #:cl-paren-fix-test
   (:use #:cl)
-  (:import-from #:cl-paren-fix #:scan #:balanced-p #:fix-text)
+  (:import-from #:cl-paren-fix #:scan #:scan-syntax #:balanced-p #:fix-text)
   (:export #:run-tests))
 (in-package #:cl-paren-fix-test)
 
@@ -244,6 +244,57 @@
       (format t "~&中段变异 ~D 例：结构还原 ~D (~,1F%)~%" tot restored rate)
       (%ck (format nil "中段结构还原率 >= 50%（实测 ~,1F%）" rate) (>= rate 50.0d0)))))
 
+(defun %syntax ()
+  (format t "~&--- 读语法层：点上下文 / #n= #n# 标签 ---~%")
+  (labels ((sx (text) (mapcar #'car (scan-syntax text)))
+           (is (label text kinds) (%ck label (equal (sx text) kinds))))
+    ;; 点上下文：非法
+    (is "S 一层两点" "(a . b . c)" '(:dot))
+    (is "S 顶层孤立点" "." '(:dot))
+    (is "S 点前无元素" "( . a)" '(:dot))
+    (is "S 点后无元素" "(a . )" '(:dot))
+    (is "S 点后多元素" "(a . b c)" '(:dot))
+    (is "S 向量内点对" "#(1 . 2)" '(:dot))
+    ;; 点上下文：合法 / 不得误报
+    (is "S 合法点对" "(a . b)" nil)
+    (is "S 普通列表" "(a b c)" nil)
+    (is "S 浮点不是点" "(1.5 0.5 .5)" nil)
+    (is "S 符号内点" "(foo.bar cl:*x*)" nil)
+    (is "S 双点是符号" "(a .. b)" nil)
+    (is "S 字符串内点" "\".\"" nil)
+    (is "S 行注释内点" "; ." nil)
+    (is "S 块注释内点" "#| . |#" nil)
+    (is "S 字符字面量点" "(list #\\.)" nil)
+    (is "S 竖线符号内点" "(list |.|)" nil)
+    (is "S 向量合法" "#(1 2 3)" nil)
+    (is "S 嵌套点对" "(let ((a '(1 . 2))) a)" nil)
+    (is "S #. 不误报点" "#.(+ 1 2)" nil)
+    (is "S quote 前缀" "'(a . b)" nil)
+    (is "S 反引号+逗号" "`(a ,b . c)" nil)
+    ;; 标签
+    (is "S 未定义引用" "#1#" '(:label))
+    (is "S 仅定义" "#1=(a b)" nil)
+    (is "S 同形式内定义后引用" "(#1=(a) #1#)" nil)
+    (is "S 跨顶层形式引用失效" "#1=(a) #1#" '(:label))
+    (is "S 先引用后定义" "(#1# #1=(a))" '(:label))
+    (is "S 编号不符" "#2=(a) #1#" '(:label))
+    (is "S 数组 dispatch 不误报" "#2A((1 2) (3 4))" nil)
+    (is "S 基数/复数 dispatch 不误报" "(list #b101 #x1f #o17 #c(1 2))" nil))
+  ;; 架构约束：新层不得改变旧语义（修复门与变异基准全建立在旧语义上）
+  (%ck "S balanced-p 对点错仍 T" (balanced-p "(a . b . c)"))
+  (%ck "S scan 对点错仍 NIL" (null (scan "(a . b . c)")))
+  (%ck "S fix-text 不动点错文本"
+       (string= (fix-text "(a . b . c)") "(a . b . c)"))
+  (%ck "S balanced-p 对标签错仍 T" (balanced-p "#1#"))
+  ;; 库自身源码必须零读语法错（否则钩子会误阻断真实开发）
+  (let ((files (append (directory (merge-pathnames "src/*.lisp" (asdf:system-source-directory :cl-paren-fix)))
+                       (directory (merge-pathnames "examples/*.lisp" (asdf:system-source-directory :cl-paren-fix)))
+                       (directory (merge-pathnames "test/*.lisp" (asdf:system-source-directory :cl-paren-fix))))))
+    (dolist (f files)
+      (let ((text (%read (namestring f))))
+        (%ck (format nil "S 库源码零读语法错 ~A" (file-namestring f))
+             (null (scan-syntax text)))))))
+
 (defun %check-hook ()
   (format t "~&--- 检查+自动修复钩子层 ---~%")
   (let ((tmp (merge-pathnames "cl-paren-fix-check-tmp.lisp" (uiop:temporary-directory))))
@@ -270,6 +321,17 @@
       (multiple-value-bind (status body) (cl-paren-fix:check-and-fix (namestring tmp))
         (%ck "字符串拒修→:fail 保留原文"
              (and (eq status :fail) (search "拒修" body))))
+      (put "(defun f (x)
+  (cons x '(a . b . c)))
+")
+      (multiple-value-bind (status body) (cl-paren-fix:check-and-fix (namestring tmp))
+        (%ck "读语法错拒修→:fail + LISP-SYNTAX-FAIL"
+             (and (eq status :fail) (search "LISP-SYNTAX-FAIL" body))))
+      (%ck "读语法错原文未被改动"
+           (string= (%read (namestring tmp))
+                    "(defun f (x)
+  (cons x '(a . b . c)))
+"))
       (ignore-errors (delete-file tmp)))))
 
 (defun run-tests ()
@@ -278,6 +340,7 @@
   (format t "~&=== cl-paren-fix 回归测试 ===~%")
   (%synthetic)
   (%midfile)
+  (%syntax)
   (%corpus)
   (%mid-mutation)
   (%check-hook)

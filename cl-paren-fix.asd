@@ -1,13 +1,14 @@
 ;;;; cl-paren-fix.asd — CL 原生 parinfer 式括号修复库（quicklisp 兼容，零外部依赖）。
 (defsystem "cl-paren-fix"
   :description "CL-native parinfer-style indent-mode parenthesis repair for Common Lisp source text."
-  :long-description "A self-contained Common Lisp library that detects and minimally repairs unbalanced parentheses in CL source, using a CL-aware lexical state machine (strings, line comments, nested #| |# block comments, #\\ character literals, |bar| symbols, single escape). Repair is indent-aware but conservative: it deletes unmatched closers, auto-closes at top-level form boundaries and at dedent boundaries (a structural line whose indent is <= the column of an unclosed opener, so a closer missing inside a mid-file form lands at the defect instead of at EOF), and balances remaining openers at EOF. The dedent candidate is only accepted when it neither deletes more existing closers nor creates more orphan indented forms than the plain top-level candidate, so legitimately aligned continuation lines (e.g. let* bindings aligned with the binding-list paren) are not mistaken for boundaries. Balanced input is returned unchanged; string/block/bar errors are refused."
-  :version "0.3.0"
+  :long-description "A self-contained Common Lisp library that detects and minimally repairs unbalanced parentheses in CL source, using a CL-aware lexical state machine (strings, line comments, nested #| |# block comments, #\\ character literals, |bar| symbols, single escape). Repair is indent-aware but conservative: it deletes unmatched closers, auto-closes at top-level form boundaries and at dedent boundaries (a structural line whose indent is <= the column of an unclosed opener, so a closer missing inside a mid-file form lands at the defect instead of at EOF), and balances remaining openers at EOF. The dedent candidate is only accepted when it neither deletes more existing closers nor creates more orphan indented forms than the plain top-level candidate, so legitimately aligned continuation lines (e.g. let* bindings aligned with the binding-list paren) are not mistaken for boundaries. Balanced input is returned unchanged; string/block/bar errors are refused. Since v0.4.0 a separate deterministic read-syntax layer (scan-syntax) reports dot-context errors and undefined #n# label references without touching the reader, *readtable*, *package* or *features*; those errors are reported for review and never auto-repaired, and the paren repair path is unchanged."
+  :version "0.4.0"
   :depends-on ()
   :components ((:module "src"
                 :serial t
                 :components ((:file "package")
                              (:file "scan")
+                             (:file "syntax")
                              (:file "fix")
                              (:file "check"))))
   :in-order-to ((test-op (test-op "cl-paren-fix/test"))))
