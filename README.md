@@ -87,6 +87,20 @@ The system has no dependencies, so it loads without pulling anything else.
 (cl-paren-fix:scan-syntax "#1#")         ; => ((:LABEL . 0))  undefined #n= label
 (cl-paren-fix:scan-syntax "(1.5 foo.bar '(a . b))") ; => NIL  no false positives
 
+;; Form-syntax contract layer (since v0.5.0, opt-in): the text is balanced AND reads
+;; cleanly, but the form violates its operator's contract. Report-only, never repaired.
+(cl-paren-fix:scan "(if 1 2 3 4)")        ; => NIL   balanced
+(cl-paren-fix:scan-syntax "(if 1 2 3 4)") ; => NIL   reads fine
+(cl-paren-fix:scan-forms "(if 1 2 3 4)")
+;; => ((:ARITY 0 "IF 至多需要 3 个参数，实际 4 个"))
+;; => 0                                    (second value: forms skipped for #.)
+(cl-paren-fix:scan-forms "(defun f (x) (+ x 1))") ; => NIL  0
+
+;; Opt in per file / per run. Default behaviour is unchanged.
+(cl-paren-fix:check-file "src/foo.lisp" :forms t)
+(cl-paren-fix:check-and-fix "src/foo.lisp" :forms t) ; => :FAIL + "LISP-FORM-FAIL", file untouched
+;; CLI:  cl-paren-fix --forms src/
+
 ;; Parens inside strings / char literals / block comments are ignored.
 (cl-paren-fix:balanced-p "(list #\\( #\\))")
 ;; => T
@@ -146,7 +160,70 @@ because some package happens not to be loaded. It reports at most one `:dot` per
 list, so cascading symptoms don't bury the actual defect.
 
 It does **not** check form syntax (`defun` / `if` / `let` / `setq` / `loop` / `format`
-argument shape) — that is the compiler's job, not the reader's.
+argument shape). Since v0.5.0 that is available as a separate, **opt-in** third layer —
+see [`scan-forms`](#scan-forms-text-key-descend-unknown) — which never changes the behaviour
+of `scan`, `scan-syntax` or `fix-text`.
+
+### `scan-forms text &key descend-unknown`
+
+Returns two values `(values errors skipped)` — the **form-syntax contract** layer (since
+v0.5.0, opt-in). `errors` is a list of **three-element** lists `((kind index detail) ...)`,
+`NIL` when clean; `index` is the 0-based offset of the offending *top-level* form and
+`detail` is a human-readable explanation. `skipped` counts top-level forms that were skipped
+because they contain `#.` (read-time evaluation), which the sandbox refuses to execute.
+
+| kind           | meaning                                                                 |
+|----------------|-------------------------------------------------------------------------|
+| `:read`        | the host reader could not read the form (missing package, missing read macro, bad number syntax, …) |
+| `:arity`       | argument count violates the operator's contract                          |
+| `:lambda-list` | illegal lambda list — parameter shape, keyword order, duplicates, unbindable symbol |
+| `:binding`     | illegal binding list or clause shape                                     |
+| `:shape`       | illegal form structure (non-symbol operator, dotted pair in code position, bad definition name, …) |
+
+Coverage: all 25 CL special operators; the standard macros `defun defmacro defmethod
+defgeneric deftype defclass defstruct defpackage define-condition define-symbol-macro
+define-modify-macro defparameter defvar defconstant in-package when unless cond case ecase
+typecase etypecase ccase ctypecase dolist dotimes do do* multiple-value-bind
+multiple-value-setq prog prog* destructuring-bind setf psetf push pop pushnew incf decf
+shiftf rotatef assert check-type with-open-file with-open-stream with-input-from-string
+with-output-to-string with-hash-table-iterator with-package-iterator
+print-unreadable-object with-simple-restart with-slots with-accessors
+with-standard-io-syntax with-condition-restarts handler-case handler-bind restart-case
+ignore-errors symbol-macrolet flet labels macrolet`; `format` control-string directive
+whitelisting and `~[` / `~{` / `~(` / `~<` pairing.
+
+This layer is **ambient-dependent by nature**: it reads with the host reader, so results
+depend on which packages and macros are loaded and on `*readtable*`. That is precisely why
+it is opt-in and separate from the deterministic lexical layers. Safety measures:
+
+- `*read-eval*` is bound to `NIL` — `#.` in inspected text is **never executed**; such forms
+  are skipped and counted, not reported as errors.
+- Reading happens in a throwaway scratch package (`CL-PAREN-FIX-FORMS-<n>`, using only
+  `COMMON-LISP`) that is deleted in an `unwind-protect`; the caller's `*package*` is untouched.
+- **No macroexpansion.** Contracts are checked on the *original* form: expanding first would
+  swallow the very errors being looked for, and `lambda` expands to `(function (lambda …))`
+  which re-expands forever.
+- Already-loaded macros and unknown special operators are **not** descended into. Arguments
+  of ordinary function calls are descended into only when they *look like calls* (a list
+  whose `car` is a symbol or a `lambda` form), so data arguments such as
+  `(define-delimiter-table v (#\Space #\Tab))` are not mistaken for code.
+- Walker depth is capped at 200 and the node budget at 200000; lambda-list nesting at 50.
+  Circular structure cannot hang the pass.
+- After a read failure the pass **resynchronises** using the first layer's paren events to
+  find the matching closer, so it still reports the *full* error list instead of stopping at
+  the first defect like the host reader does.
+
+Known boundaries: `loop` is opaque (its own grammar, no descent); `#+` / `#-` only checks the
+selected branch; `defclass` / `defstruct` / `defpackage` option lists are not descended;
+backquote templates are walked on SBCL but are already expanded at read time on LispWorks.
+`ecase` / `etypecase` with a trailing `otherwise` is **not** flagged — CLHS calls it an error
+but both SBCL and LispWorks accept it, and flagging it would be a false positive in practice.
+Sequential rebinding (`let*` / `do*` / `prog*`, `&aux` shadowing a parameter) is legal and not
+flagged; only *parallel* binding duplicates are.
+
+Callers should confirm the first two layers are clean before consulting this one —
+unbalanced text cannot be read meaningfully. `check-file` / `check-and-fix` enforce that
+ordering automatically.
 
 ### `fix-text text`
 
@@ -171,23 +248,36 @@ Since v0.2.0 the library also hosts the **paren checker and the editor-hook auto
 layer** (previously a separate `tools/lisp-paren-check.lisp`), so checking and fixing share
 one versioned code base:
 
-- `check-file path` → `(values errors text)`; scans a file (line-normalized read).
-  Since v0.4.0 `errors` combines **both** layers: paren/string/comment closure (`scan`)
-  and read syntax (`scan-syntax`).
+- `check-file path &key forms` → `(values errors text)`; scans a file (line-normalized read).
+  Since v0.4.0 `errors` combines **both** lexical layers: paren/string/comment closure (`scan`)
+  and read syntax (`scan-syntax`). Since v0.5.0 `:forms t` additionally appends the third-layer
+  form-syntax contract errors — **only when the first two layers are clean**, because
+  unbalanced text cannot be read meaningfully and appending would only add noise.
+  Default (`forms` omitted) behaviour is byte-identical to v0.4.1.
 - `format-errors path text errors &optional header` → multi-line human-readable feedback
   (line:col + snippet). `header` defaults to `"LISP-PAREN-FAIL"`; the syntax layer uses
-  `"LISP-SYNTAX-FAIL"`.
+  `"LISP-SYNTAX-FAIL"` and the contract layer `"LISP-FORM-FAIL"`. Both error shapes are
+  accepted in one list: dotted pairs `(kind . index)` from the lexical layers and
+  three-element lists `(kind index detail)` from `scan-forms`, whose `detail` is printed on
+  an indented second line.
 - `lisp-file-p path` → true for `.lisp / .asd / .lsp / .cl`.
 - `json-string json key` → extract a string field from a hook JSON payload.
-- `check-and-fix path` → `(values status body)` with `status` ∈ `:ok / :fixed / :fail`.
+- `check-and-fix path &key forms` → `(values status body)` with `status` ∈ `:ok / :fixed / :fail`.
   On a paren-only failure it repairs via `fix-text`, writes the file, re-checks, and returns
   `:fixed` plus an `LISP-PAREN-AUTOFIXED` header, the edit list and a per-line `-/+` diff for
   review. Refused / failed repairs keep or restore the original and return `:fail`.
   **Read-syntax errors (`:dot` / `:label`) are never auto-repaired** — same policy as
   string / block-comment errors: report `LISP-SYNTAX-FAIL` and return `:fail`, leaving the
   file byte-for-byte untouched. The paren repair path itself is unchanged.
+  Since v0.5.0 `:forms t` consults the contract layer once the first two layers are clean;
+  its errors are likewise **never auto-repaired** (intent cannot be safely inferred) and
+  yield `:fail` with a `LISP-FORM-FAIL` header, file untouched. With `:forms t` a paren-only
+  defect still auto-repairs exactly as before — the third layer is not consulted at all.
 - `main` → CLI / hook entry (`--hook` reads a PostToolUse JSON on stdin; otherwise checks
-  FILE/DIR args). Non-`:ok` exits 2 with the feedback on stderr so editors/agents see the diff.
+  FILE/DIR args, with `--forms` enabling the third layer). Non-`:ok` exits 2 with the feedback
+  on stderr so editors/agents see the diff. **The editor hook deliberately does not enable
+  `--forms`**: contract checking is ambient-dependent and report-only, so it stays an explicit
+  opt-in for batch / CI use rather than something that can block an edit.
 
 ## How it works
 
@@ -277,6 +367,46 @@ independently written spec and exhausts all 128 ASCII single characters.
 fall inside noise (safety 0 was actually *slowest*), while this library runs inside an editor
 hot-image hook where an out-of-bounds index must signal a condition, not corrupt memory.
 
+### The form-syntax contract layer (since v0.5.0)
+
+The first two layers are lexical and deterministic. The third asks a different question:
+*now that the text reads, do the forms obey the contracts of the operators they call?*
+`(if 1 2 3 4)` is perfectly balanced and reads cleanly, yet it is wrong.
+
+**Why not just compile?** Measured on both implementations: SBCL 2.5.10's `compile` does
+**not re-signal** caught errors — it prints `; caught ERROR: …` / `; compilation unit finished`
+and returns normally, so a compile-based gate is *blind* to exactly these defects (all seven
+shape-error probes returned "OK"). LispWorks 8.1.2 does signal them. A contract walker is
+therefore genuinely needed rather than a convenience wrapper around the compiler.
+
+**Why not macroexpand first?** `defun`, `when` and `lambda` are macros on both implementations.
+Expanding before checking swallows the contract error being looked for, and `lambda` expands
+to `(function (lambda …))`, which re-expands forever. Contracts are checked on the original
+form; the `macro-function` / `special-operator-p` classification was verified identical on
+SBCL and LispWorks for every operator the walker dispatches on.
+
+**Decoupling is structural, not a promise.** `src/scan.lisp`, `src/syntax.lisp`,
+`src/delims.lisp` and `src/fix.lisp` are *untouched* by this release. The new layer lives in
+`src/forms.lisp`, is reached only through `scan-forms` or an explicit `:forms t` / `--forms`,
+and reuses the first layer's `%tokenize` paren events purely for resynchronisation after a
+read failure. The editor hook does not enable it.
+
+Measured acceptance (identical 92-text corpus, both implementations):
+
+| gate | SBCL 2.5.10 | LispWorks 8.1.2 |
+|---|---|---|
+| `run-tests` | 263 PASS / 0 FAIL | 263 PASS / 0 FAIL |
+| `scan` + `scan-syntax` vs recorded v0.4.0 baseline | 92 / 92 identical | 92 / 92 identical |
+| `fix-text` | only the 3 already-unbalanced texts touched | same |
+| `scan-forms` on the 78 texts whose first two layers are clean | **0 errors** | **0 errors** |
+| `scan-forms` full corpus pass | 28 ms | 27 ms |
+
+The last two rows are the point: zero false positives on real code on *both* implementations,
+and a cost small enough that enabling it in a batch gate is free. The much larger error counts
+seen when running `scan-forms` over the *whole* corpus come entirely from the deliberately
+broken synthetic texts — which is why `check-file` / `check-and-fix` only consult the third
+layer once the first two are clean.
+
 ## Limitations (read before trusting output)
 
 - **Trailing-closer-count errors** (the most common case) are repaired **exactly** — balance is
@@ -295,10 +425,17 @@ hot-image hook where an out-of-bounds index must signal a condition, not corrupt
   conditionals, `#S` structure syntax, `#nA` array rank/dimensions, character-name validity,
   number syntax (`#b102`, `#xZZ`, `1/0`, `#c(1 2 3)`), or circular-structure resolution —
   those either depend on ambient environment state or are low-frequency. `#nA(...)` is
-  treated as an ordinary list. Form syntax (special-operator argument counts, binding shape,
-  `lambda-list` legality, `loop` clauses, `format` control strings) is out of scope entirely:
-  the reader cannot see it, and SBCL's `compile` reports such errors into a compilation unit
-  without re-signalling them, so a compile-based gate needs implementation-specific plumbing.
+  treated as an ordinary list.
+- **Form syntax is a separate opt-in layer, not part of the default gate.** Since v0.5.0
+  `scan-forms` checks special-operator / standard-macro argument counts, lambda-list legality,
+  binding and clause shapes, definition-name shapes, `setq` / `setf` targets and `format`
+  control strings. It is **ambient-dependent** (it uses the host reader, so results depend on
+  loaded packages and macros), **report-only** (never auto-repaired), and **off by default** —
+  `scan`, `scan-syntax`, `fix-text`, `check-file`, `check-and-fix` and the editor hook behave
+  exactly as before unless `:forms t` / `--forms` is given. It is still not a semantic
+  verifier: `loop` clauses are opaque, unknown macros are not descended into, and a
+  contract-clean file can still be wrong. A compile-based gate is not a substitute — SBCL's
+  `compile` reports such errors into a compilation unit without re-signalling them.
 - This is a syntactic balancer, not a semantic verifier — a balanced file can still be wrong.
 
 ## Running tests
@@ -336,6 +473,20 @@ independently written spec, `%delimiter-p` agreement over every ASCII code, non-
 back to "ordinary character", `#\.` staying a constituent character, and an exhaustive
 all-ASCII single-character oracle for both `balanced-p` and `scan-syntax` whose expectations
 are derived from the spec rather than from the implementation.
+
+Since v0.5.0 the suite adds a **form-syntax contract group** (98 assertions): legal forms that
+must not be flagged (full-section lambda lists, `&whole` / `&environment` / `&body`, dotted and
+nested destructuring, `&key ((:k var) …)`, all three `with-output-to-string` shapes, `format`
+directives, `(setf …)` places and `(defun (setf f) …)`, sequential rebinding, `&aux` shadowing,
+data arguments to unknown macros, `ecase` with `otherwise`), illegal forms that must be caught
+across all five error kinds, reader-failure resynchronisation, the `#.` sandbox and its skip
+count, scratch-package cleanup, and preservation of `*package*` / `*read-eval*`. It also
+asserts the **architecture constraint** that the third layer is genuinely opt-in: `scan`,
+`scan-syntax`, `balanced-p` and `fix-text` are unchanged on contract-broken text; `check-file`
+and `check-and-fix` ignore the layer by default; `:forms t` yields `:fail` + `LISP-FORM-FAIL`
+with the file byte-unchanged; a paren-only defect still auto-repairs under `:forms t`; a
+read-syntax error takes precedence and suppresses the third layer; and every library source
+file is contract-clean.
 
 ## Compatibility
 

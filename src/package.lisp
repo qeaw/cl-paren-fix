@@ -3,6 +3,7 @@
   (:use #:cl)
   (:export #:scan
            #:scan-syntax
+           #:scan-forms
            #:balanced-p
            #:fix-text
            #:fix-file

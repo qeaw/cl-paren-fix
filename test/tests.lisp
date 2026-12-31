@@ -369,6 +369,142 @@
 "))
       (ignore-errors (delete-file tmp)))))
 
+(defun %forms ()
+  (format t "~&--- 第三层：形式语法契约（opt-in）---~%")
+  (labels ((kinds (text) (mapcar #'first (cl-paren-fix:scan-forms text)))
+           (ok (label text) (%ck label (null (cl-paren-fix:scan-forms text))))
+           (bad (label text kind) (%ck label (and (member kind (kinds text)) t))))
+    ;; 合法：不得误报
+    (ok "F defun/let 基本形" "(defun foo (x) (+ x 1)) (let ((a 1) (b 2)) (list a b))")
+    (ok "F 全段 lambda 列表"
+        "(lambda (x &optional (y 2 yp) &rest r &key (k 3) &aux (z 4)) (list x y r k z))")
+    (ok "F 宏 &whole &environment &body"
+        "(defmacro m (&whole w &environment e x &body body) (declare (ignore w e)) `(progn ,@body))")
+    (ok "F 解构点尾" "(destructuring-bind (a . b) '(1 . 2) (list a b))")
+    (ok "F 嵌套解构 + &key" "(destructuring-bind (a (b c) &key d) x (list a b c d))")
+    (ok "F &key 关键字对" "(defmacro m ((a b) &key ((:k var) 1 varp)) `(list ,a ,b ,var))")
+    (ok "F do/case/handler-case"
+        "(do ((i 0 (1+ i))) ((= i 3) :done) (print i)) (case x (1 :a) ((2 3) :b) (otherwise :c))")
+    (ok "F handler-case/restart-case"
+        "(handler-case (foo) (error (e) (print e))) (restart-case (foo) (retry () :report \"r\" (bar)))")
+    (ok "F with-output-to-string 三形"
+        "(with-output-to-string (o) (princ 1 o)) (with-output-to-string (o \"s\") (princ 1 o)) (with-output-to-string (o \"s\" :element-type 'character) (princ 1 o))")
+    (ok "F format 合法指令" "(format t \"~{~A~^, ~}\" l) (format nil \"~10,2,'0d\" x) (format t \"~:[no~;yes~]\" f)")
+    (ok "F eval-when/defstruct/defmethod"
+        "(eval-when (:compile-toplevel :load-toplevel :execute) (defun f () 1)) (defstruct (foo (:conc-name f-)) a b) (defmethod f :before ((x integer)) (print x))")
+    (ok "F setf 函数名/位置" "(defun (setf foo) (v x) v) (setf (values a b) (values 1 2)) (pushnew 1 xs :test #'equal)")
+    (ok "F lambda 调用两种写法" "#'(lambda (x) x) ((lambda (x) x) 1)")
+    (ok "F 文档串+declare" "(defun f (x) \"doc\" (declare (ignore x)) nil)")
+    (ok "F loop 不下钻" "(loop for i from 1 to 3 do (print i))")
+    (ok "F 顺序绑定重名合法" "(let* ((a 1) (a 2)) a) (do* ((a 1) (a 2)) ((= a 2)) nil) (prog* ((a 1) (a 2)) nil)")
+    (ok "F 嵌套同名遮蔽合法" "(let ((a 1)) (let ((a 2)) a))")
+    (ok "F &aux 遮蔽参数合法" "(defun f (a &aux (a 2)) a)")
+    (ok "F 未知宏的数据实参放行" "(define-delimiter-table v (#\\Space #\\Tab #\\Newline))")
+    (ok "F 未知函数实参里的合法形式" "(my-fn (if 1 2 3))")
+    (ok "F ecase 带 otherwise 不误报" "(ecase x (1 :a) (otherwise :b))")
+    ;; 非法：必须捕获
+    (bad "F if 参数过多" "(if 1 2 3 4)" :arity)
+    (bad "F setq 目标非符号" "(setq 1 2)" :shape)
+    (bad "F let 绑定三元" "(let ((a 1 2)) a)" :binding)
+    (bad "F 绑定关键字" "(let ((:a 1)) a)" :shape)
+    (bad "F let 并行重名" "(let ((a 1) (a 2)) a)" :binding)
+    (bad "F do 并行重名" "(do ((a 1) (a 2)) (nil) nil)" :binding)
+    (bad "F flet 重名" "(flet ((f () 1) (f () 2)) (f))" :binding)
+    (bad "F symbol-macrolet 重名" "(symbol-macrolet ((m 1) (m 2)) m)" :binding)
+    (bad "F defun 名非符号" "(defun 1 (x) x)" :shape)
+    (bad "F 参数重名" "(defun f (x x) x)" :lambda-list)
+    (bad "F &rest 多参" "(defun f (&rest a b) a)" :lambda-list)
+    (bad "F 关键字顺序错" "(defun f (&key a &optional b) a)" :lambda-list)
+    (bad "F &optional 四元" "(defun f (&optional (a 1 2 3)) a)" :lambda-list)
+    (bad "F &allow-other-keys 越段" "(defun f (&allow-other-keys) 1)" :lambda-list)
+    (bad "F &environment 非宏" "(lambda (&environment e) 1)" :lambda-list)
+    (bad "F eval-when 非法 situation" "(eval-when (:bogus) 1)" :shape)
+    (bad "F setf 缺值" "(setf a)" :arity)
+    (bad "F format 未知指令" "(format t \"~q\" x)" :shape)
+    (bad "F format 未闭合迭代" "(format t \"~{~a\" x)" :shape)
+    (bad "F format 孤立闭合" "(format t \"~]\" x)" :shape)
+    (bad "F multiple-value-bind 非符号" "(multiple-value-bind (a 1) (values 1) a)" :shape)
+    (bad "F dolist 绑定缺项" "(dolist (x) (print x))" :binding)
+    (bad "F handler-case 参数过多" "(handler-case (foo) (error (a b) a))" :binding)
+    (bad "F flet 缺 lambda 列表" "(flet ((f)) (f))" :binding)
+    (bad "F cond 空子句" "(cond ())" :binding)
+    (bad "F 数字作运算符" "(1 2 3)" :shape)
+    (bad "F 代码位点对" "(a . b)" :shape)
+    (bad "F 嵌套契约错" "(defun f (x) (if 1 2 3 4))" :arity)
+    (bad "F 未知函数实参里的契约错" "(my-fn (if 1 2 3 4))" :arity)
+    (bad "F 包不存在" "(no-such-package-xyz:foo 1)" :read)
+    (bad "F with-open-file 缺流名" "(with-open-file (s) (read s))" :binding)
+    (bad "F defmethod 缺 lambda 列表" "(defmethod foo)" :arity)
+    (bad "F check-type 参数过多" "(check-type x integer 5)" :shape)
+    (bad "F defparameter 参数过多" "(defparameter *x* 1 2)" :shape)
+    ;; 读入失败后仍继续检查后续形式（宿主 reader 本身停在第一个错）
+    (%ck "F 读错后重同步继续"
+         (equal (kinds "(no-such-package-xyz:foo 1) (if 1 2 3 4)") '(:read :arity)))
+    ;; 沙箱：#. 不执行、只跳过并计数
+    (%ck "F #. 跳过不报错且计数"
+         (multiple-value-bind (e s) (cl-paren-fix:scan-forms "(list #.(+ 1 2))")
+           (and (null e) (= s 1))))
+    (%ck "F #. 之后仍继续检查"
+         (multiple-value-bind (e s) (cl-paren-fix:scan-forms "(list #.(+ 1 2)) (if 1 2 3 4)")
+           (and (= s 1) (equal (mapcar #'first e) '(:arity)))))
+    (%ck "F scratch 包全部清理"
+         (notany (lambda (p) (search "CL-PAREN-FIX-FORMS-" (package-name p)))
+                 (list-all-packages)))
+    (%ck "F 不改变 *package* / *read-eval*"
+         (let ((p *package*) (re *read-eval*))
+           (cl-paren-fix:scan-forms "(defun f (x) (cl:+ x 1))")
+           (and (eq p *package*) (eq re *read-eval*))))
+    (%ck "F 错误形状为三元列表"
+         (let ((e (first (cl-paren-fix:scan-forms "(if 1 2 3 4)"))))
+           (and (= (length e) 3) (eq (first e) :arity)
+                (integerp (second e)) (stringp (third e)))))
+    (%ck "F descend-unknown nil 不下钻实参"
+         (null (cl-paren-fix:scan-forms "(my-fn (if 1 2 3 4))" :descend-unknown nil))))
+  ;; 架构约束：第三层完全 opt-in，默认路径与前两层逐字节不变
+  (let ((bad-text "(defun f (x) (if 1 2 3 4))"))
+    (%ck "F scan 对契约错仍 NIL" (null (scan bad-text)))
+    (%ck "F scan-syntax 对契约错仍 NIL" (null (scan-syntax bad-text)))
+    (%ck "F balanced-p 对契约错仍 T" (balanced-p bad-text))
+    (%ck "F fix-text 不动契约错文本" (string= (fix-text bad-text) bad-text)))
+  (let ((tmp (merge-pathnames "cl-paren-fix-forms-tmp.lisp" (uiop:temporary-directory))))
+    (flet ((put (s) (with-open-file (o tmp :direction :output :if-exists :supersede
+                                     :external-format :utf-8)
+                      (write-string s o))))
+      (put "(defun f (x) (if 1 2 3 4))
+")
+      (%ck "F cl-paren-fix:check-file 默认不查第三层" (null (cl-paren-fix:check-file (namestring tmp))))
+      (%ck "F cl-paren-fix:check-file :forms t 报契约错"
+           (equal (mapcar #'first (cl-paren-fix:check-file (namestring tmp) :forms t)) '(:arity)))
+      (multiple-value-bind (status body) (cl-paren-fix:check-and-fix (namestring tmp))
+        (%ck "F cl-paren-fix:check-and-fix 默认 :ok" (and (eq status :ok) (null body))))
+      (multiple-value-bind (status body) (cl-paren-fix:check-and-fix (namestring tmp) :forms t)
+        (%ck "F cl-paren-fix:check-and-fix :forms t → :fail + LISP-FORM-FAIL"
+             (and (eq status :fail) (search "LISP-FORM-FAIL" body)
+                  (search "不自动修复" body))))
+      (%ck "F 契约错原文未被改动"
+           (string= (%read (namestring tmp)) "(defun f (x) (if 1 2 3 4))
+"))
+      ;; 前两层不干净时第三层不参与（不平衡文本读入必然失败，追加只是噪声）
+      (put "(defun f (x) (if 1 2 3 4)
+")
+      (%ck "F 括号错时 :forms t 仍走自动修复"
+           (let ((r (cl-paren-fix:check-file (namestring tmp) :forms t)))
+             (and (equal (mapcar #'car r) '(:unclosed))
+                  (eq (nth-value 0 (cl-paren-fix:check-and-fix (namestring tmp) :forms t)) :fixed))))
+      ;; 读语法错优先于第三层
+      (put "(defun f (x) (if 1 2 3 4) '(a . b . c))
+")
+      (%ck "F 读语法错时第三层不追加"
+           (equal (mapcar #'car (cl-paren-fix:check-file (namestring tmp) :forms t)) '(:dot)))
+      (ignore-errors (delete-file tmp))))
+  ;; 库自身源码必须零形式契约错
+  (let ((files (append (directory (merge-pathnames "src/*.lisp" (asdf:system-source-directory :cl-paren-fix)))
+                       (directory (merge-pathnames "examples/*.lisp" (asdf:system-source-directory :cl-paren-fix)))
+                       (directory (merge-pathnames "test/*.lisp" (asdf:system-source-directory :cl-paren-fix))))))
+    (dolist (f files)
+      (%ck (format nil "F 库源码零契约错 ~A" (file-namestring f))
+           (null (cl-paren-fix:scan-forms (%read (namestring f))))))))
+
 (defun run-tests ()
   "运行全部测试，返回失败数（0=全过）。"
   (setf *pass* 0 *fail* 0)
@@ -380,6 +516,7 @@
   (%corpus)
   (%mid-mutation)
   (%check-hook)
+  (%forms)
   (format t "~&~%=== 汇总: ~D PASS / ~D FAIL ===~%" *pass* *fail*)
   (format t "~&~A~%" (if (zerop *fail*) "CL-PAREN-FIX-TEST-OK" "CL-PAREN-FIX-TEST-FAILED"))
   *fail*)

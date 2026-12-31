@@ -33,16 +33,27 @@
     (:block "块注释 #| 未闭合（缺少 |#）")
     (:bar "竖线符号 | 未闭合")
     (:dot "点上下文非法（孤立点 / 一层多点 / 点前无元素 / 点后无元素或多于一个元素）")
-    (:label "#n# 引用了未定义的 #n= 标签（标签作用域限于同一顶层形式）")))
+    (:label "#n# 引用了未定义的 #n= 标签（标签作用域限于同一顶层形式）")
+    (:read "宿主 reader 读入失败（包不存在 / 读宏缺失 / 数字语法错等）")
+    (:arity "参数个数不符合该运算符的契约")
+    (:lambda-list "lambda 列表非法（参数形状 / 关键字顺序 / 重名 / 不可绑定符号）")
+    (:binding "绑定列表或子句形状非法")
+    (:shape "形式结构非法")))
 
 (defun format-errors (path text errors &optional (header "LISP-PAREN-FAIL"))
-  "把扫描错误格式化为多行反馈文本（含行:列与代码片段）。header 可指定首行标记。"
+  "把扫描错误格式化为多行反馈文本（含行:列与代码片段）。header 可指定首行标记。
+前两层错误是 (kind . index)；第三层（scan-forms）是 (kind index detail)，
+多出的 detail 另起一行输出。两种形状可混在同一列表里。"
   (let ((starts (%line-starts text)))
     (with-output-to-string (o)
       (format o "~a ~a~%" header path)
       (dolist (e errors)
-        (multiple-value-bind (ln col) (%line-col starts (cdr e))
-          (format o "  ~a @ ~d:~d  | ~a~%" (%kind-zh (car e)) ln col (%snippet text starts ln)))))))
+        (let ((idx (if (consp (cdr e)) (second e) (cdr e)))
+              (detail (and (consp (cdr e)) (third e))))
+          (multiple-value-bind (ln col) (%line-col starts idx)
+            (format o "  ~a @ ~d:~d  | ~a~%"
+                    (%kind-zh (car e)) ln col (%snippet text starts ln))
+            (when detail (format o "      → ~a~%" detail))))))))
 
 (defun %read-normalized (path)
   (with-open-file (s path :direction :input :external-format :utf-8)
@@ -104,22 +115,38 @@
           (push a paths)))
     (nreverse paths)))
 
-(defun check-file (path)
+(defun check-file (path &key forms)
   "读文件（行规范化）扫描，返回 (values errors text)。
-errors 含两层：括号/字符串/注释闭合（%scan）+ 读语法（%scan-syntax）。"
+errors 含两层：括号/字符串/注释闭合（%scan）+ 读语法（%scan-syntax）。
+:forms t 额外追加第三层形式语法契约错误（opt-in，默认关闭）；仅在前两层
+干净时才读入形式——不平衡文本读入必然失败，追加只会产生噪声。"
   (let ((text (%read-normalized path)))
-    (values (append (%scan text) (%scan-syntax text)) text)))
+    (let ((errors (append (%scan text) (%scan-syntax text))))
+      (values (if (and forms (null errors))
+                  (append errors (scan-forms text))
+                  errors)
+              text))))
 
-(defun check-and-fix (path)
+(defun check-and-fix (path &key forms)
   "返回 (values status body)。status: :ok / :fixed / :fail；body 为反馈文本（:ok 时 NIL）。
 检查失败且仅括号错误时调 fix-text 自动修复写盘→复查；复查通过回 :fixed + diff 供审查；
 拒修/修复失败/复查失败均保留或还原原文回 :fail。
-读语法错（:dot/:label）与字符串/块注释同策略：只报告、不自动修复，一律 :fail。"
+读语法错（:dot/:label）与字符串/块注释同策略：只报告、不自动修复，一律 :fail。
+:forms t 时（opt-in，默认关闭）前两层干净后再走第三层形式语法契约；
+第三层错误同样只报告不修复，回 :fail + LISP-FORM-FAIL。默认路径与旧版逐字节一致。"
   (let* ((orig (%read-text path))
          (errors (%scan orig))
          (syntax (%scan-syntax orig)))
     (cond
-      ((and (null errors) (null syntax)) (values :ok nil))
+      ((and (null errors) (null syntax))
+       (let ((form-errs (and forms (scan-forms orig))))
+         (if form-errs
+             (values :fail
+                     (concatenate 'string
+                                  (format-errors path orig form-errs "LISP-FORM-FAIL")
+                                  "形式语法契约错误不自动修复（意图无法安全推断），请手动修正后重试。"
+                                  '(#\Newline)))
+             (values :ok nil))))
       (syntax
        (values :fail
                (concatenate 'string
@@ -211,19 +238,29 @@ errors 含两层：括号/字符串/注释闭合（%scan）+ 读语法（%scan-s
     (error () (%exit 0))))
 
 (defun %cli (args)
-  (let ((paths (%collect args)))
+  (let* ((forms (and (member "--forms" args :test #'string=) t))
+         (paths (%collect (remove "--forms" args :test #'string=))))
     (when (null paths)
-      (format t "usage: cl-paren-fix [--hook] FILE.lisp|DIR ...~%")
+      (format t "usage: cl-paren-fix [--hook] [--forms] FILE.lisp|DIR ...~%")
       (%exit 1))
     (let ((failed 0) (checked 0))
       (dolist (p paths)
         (handler-case
-            (multiple-value-bind (errors text) (check-file p)
+            (multiple-value-bind (errors text) (check-file p :forms forms)
               (incf checked)
-              (cond (errors (incf failed) (write-string (format-errors p text errors)))
+              (cond (errors
+                     (incf failed)
+                     ;; 第三层错误是三元列表 (kind index detail)，前两层是点对。
+                     ;; check-file 只在前两层干净时追加第三层，故不会混形。
+                     (write-string
+                      (format-errors p text errors
+                                     (if (consp (cdr (first errors)))
+                                         "LISP-FORM-FAIL"
+                                         "LISP-PAREN-FAIL"))))
                     (t (format t "OK ~a~%" p))))
           (error (e) (format t "SKIP ~a: ~a~%" p e))))
-      (format t "== ~d files checked, ~d failed ==~%" checked failed)
+      (format t "== ~d files checked, ~d failed~a ==~%" checked failed
+              (if forms " (含第三层形式契约)" ""))
       (%exit (if (zerop failed) 0 1)))))
 
 (defun %user-args ()
