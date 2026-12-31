@@ -6,14 +6,17 @@
 ;;;; （defun/if/let/loop/format 的参数合法性属编译器职责，reader 本身也查不了）。
 (in-package #:cl-paren-fix)
 
-(defun %delimiter-p (c)
-  "token 边界字符：空白 + 终止型宏字符。注意 #\. 是构成字符（1.5 / foo.bar 不是点标记）。"
-  (or (member c '(#\Space #\Tab #\Newline #\Return #\Page #\Linefeed))
-      (member c '(#\( #\) #\" #\; #\# #\' #\` #\,))))
+;;; declaim 的作用域是编译单元，compile-file 不跨文件继承，故本文件重申表类型与 inline。
+(declaim (type (simple-array fixnum 1) *delim-table*)
+         (inline %delimiter-p))
 
 (defun %token-end (text i n)
-  "从 i 起扫到 token 结束，返回结束偏移（不含）。处理 \\ 单转义与 |...| 多转义段。"
+  "从 i 起扫到 token 结束，返回结束偏移（不含）。处理 \\ 单转义与 |...| 多转义段。
+定界符判定＝查表（空白 / 前缀宏 ' ` , / 括号 / 引号 / 分号 / # / | / \\）；
+| 与 \\ 在 cond 里先于该判定处理。#\. 是构成字符（1.5 / foo.bar 不是点标记），不在表内。"
+  (declare (optimize (speed 3) (safety 1)) (type string text) (type fixnum i n))
   (let ((j i))
+    (declare (type fixnum j))
     (loop while (< j n) do
       (let ((c (schar text j)))
         (cond
@@ -37,10 +40,10 @@
 不检查括号平衡与字符串/注释闭合——那些由 %scan 负责，本层不重复报。
 已知边界：#nA(...) 数组按普通列表处理（不查点对与秩/维数）；#+/#- 未选分支照常扫描；
 包存在性、#S 结构、循环结构解析依赖环境态，本层一律不查。"
-  (declare (type string text))
-  (let ((n (length text)) (i 0) (state 0) (start 0) (cdepth 0)
+  (declare (optimize (speed 3) (safety 1)) (type string text))
+  (let ((n (length text)) (i 0) (state 0) (cdepth 0)
         (stack nil) (labels nil) (errors nil))
-    (declare (type fixnum n i state start cdepth) (type list stack labels errors))
+    (declare (type fixnum n i state cdepth) (type list stack labels errors))
     (labels ((push-err (kind idx) (push (cons kind idx) errors))
            (element (idx)
              ;; 一个完整元素结束：计入所在层；若已在顶层则该形式读完，标签作用域结束。
@@ -51,14 +54,14 @@
                          ((eq (cdr cell) t) (setf (cdr cell) :done))
                          ((eq (cdr cell) :done)
                           (push-err :dot idx) (setf (cdr cell) :bad))
-                         (t (incf (car cell)))))
+                         (t (incf (the fixnum (car cell))))))
                  (setf labels nil)))
            (dot-marker (idx)
              (cond ((null stack) (push-err :dot idx))
                    ((eq (cdr (car stack)) :bad))
                    ((cdr (car stack))
                     (push-err :dot idx) (setf (cdr (car stack)) :bad))
-                   ((zerop (car (car stack)))
+                   ((zerop (the fixnum (car (car stack))))
                     (push-err :dot idx) (setf (cdr (car stack)) :bad))
                    (t (setf (cdr (car stack)) t))))
            (open-level (&optional (init nil)) (push (cons 0 init) stack))
@@ -71,49 +74,54 @@
         (let ((c (schar text i)))
           (cond
             ((= state 0)
-             (cond
-               ((char= c #\;) (setf state 1) (incf i))
-               ((and (char= c #\#) (< (1+ i) n) (char= (schar text (1+ i)) #\|))
-                (setf state 2 cdepth 1 start i) (incf i 2))
-               ((and (char= c #\#) (< (1+ i) n) (char= (schar text (1+ i)) #\\))
-                (incf i 2)
-                (when (< i n)
-                  (if (alpha-char-p (schar text i))
-                      (loop while (and (< i n)
-                                       (let ((ch (schar text i)))
-                                         (or (alphanumericp ch)
-                                             (char= ch #\-) (char= ch #\_))))
-                            do (incf i))
-                      (incf i)))
-                (element i))
-               ;; #. 读时求值：本层不检查其内容，跳过标记本身避免把 '.' 误判为点标记
-               ((and (char= c #\#) (< (1+ i) n) (char= (schar text (1+ i)) #\.))
-                (incf i 2))
-               ;; #(...) 向量：不允许点对，故该层初始即「禁止点」状态
-               ((and (char= c #\#) (< (1+ i) n) (char= (schar text (1+ i)) #\())
-                (open-level :vec) (incf i 2))
-               ((char= c #\#)
-                (let ((j (1+ i)))
-                  (loop while (and (< j n) (digit-char-p (schar text j))) do (incf j))
-                  (cond
-                    ((and (> j (1+ i)) (< j n) (char= (schar text j) #\=))
-                     (push (subseq text (1+ i) j) labels)
-                     (setf i (1+ j)))
-                    ((and (> j (1+ i)) (< j n) (char= (schar text j) #\#))
-                     (unless (member (subseq text (1+ i) j) labels :test #'string=)
-                       (push-err :label i))
-                     (setf i (1+ j))
-                     (element i))
-                    ((and (> j (1+ i)) (< j n) (alpha-char-p (schar text j)))
-                     (setf i (1+ j)))
-                    (t (incf i)))))
-               ((char= c #\") (setf state 3 start i) (incf i))
-               ((char= c #\|) (setf state 4 start i) (incf i))
-               ((char= c #\() (open-level) (incf i))
-               ((char= c #\)) (close-level i) (incf i))
-               ;; 前缀宏自身不算元素，其后的形式才算
-               ((member c '(#\' #\` #\,)) (incf i))
-               ((%delimiter-p c) (incf i))
+             ;; 状态分派用字符键：同料实测 LW 880ms vs 查表 1028ms，SBCL 511 vs 522（噪声内）。
+             (case c
+               (#\; (setf state 1) (incf i))
+               (#\#
+                (if (< (1+ i) n)
+                    (let ((d (schar text (1+ i))))
+                      (cond
+                        ((char= d #\|) (setf state 2 cdepth 1) (incf i 2))
+                        ((char= d #\\)
+                         (incf i 2)
+                         (when (< i n)
+                           (if (alpha-char-p (schar text i))
+                               (loop while (and (< i n)
+                                                (let ((ch (schar text i)))
+                                                  (or (alphanumericp ch)
+                                                      (char= ch #\-) (char= ch #\_))))
+                                     do (incf i))
+                               (incf i)))
+                         (element i))
+                        ;; #. 读时求值：本层不检查其内容，跳过标记本身避免把 '.' 误判为点标记
+                        ((char= d #\.) (incf i 2))
+                        ;; #(...) 向量：不允许点对，故该层初始即「禁止点」状态
+                        ((char= d #\() (open-level :vec) (incf i 2))
+                        (t
+                         (let ((j (1+ i)))
+                           (declare (type fixnum j))
+                           (loop while (and (< j n) (digit-char-p (schar text j)))
+                                 do (incf j))
+                           (cond
+                             ((and (> j (1+ i)) (< j n) (char= (schar text j) #\=))
+                              (push (subseq text (1+ i) j) labels)
+                              (setf i (1+ j)))
+                             ((and (> j (1+ i)) (< j n) (char= (schar text j) #\#))
+                              (unless (member (subseq text (1+ i) j) labels :test #'string=)
+                                (push-err :label i))
+                              (setf i (1+ j))
+                              (element i))
+                             ((and (> j (1+ i)) (< j n) (alpha-char-p (schar text j)))
+                              (setf i (1+ j)))
+                             (t (incf i)))))))
+                    (incf i)))
+               (#\" (setf state 3) (incf i))
+               (#\| (setf state 4) (incf i))
+               (#\( (open-level) (incf i))
+               (#\) (close-level i) (incf i))
+               ;; 空白与前缀宏 ' ` , 同类：跳过，前缀宏自身不算元素，其后的形式才算
+               ((#\Space #\Tab #\Newline #\Return #\Page #\Linefeed #\' #\` #\,)
+                (incf i))
                (t
                 (let ((j (%token-end text i n)))
                   (if (and (= (- j i) 1) (char= (schar text i) #\.))

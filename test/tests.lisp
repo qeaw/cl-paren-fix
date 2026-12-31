@@ -295,6 +295,41 @@
         (%ck (format nil "S 库源码零读语法错 ~A" (file-namestring f))
              (null (scan-syntax text)))))))
 
+(defun %delims ()
+  (format t "~&--- 定界符分派表 ---~%")
+  (let* ((tbl cl-paren-fix::*delim-table*)
+         (spec (append (mapcar #'code-char '(32 9 10 13 12))
+                       '(#\' #\` #\, #\( #\) #\" #\| #\; #\# #\\)))
+         (want (make-array 128 :element-type 'fixnum :initial-element 0)))
+    (dolist (c spec)
+      (setf (aref want (char-code c)) 1))
+    (%ck "D 表为 128 项 (simple-array fixnum 1)"
+         (and (= (length tbl) 128) (typep tbl '(simple-array fixnum 1))))
+    (%ck "D 全 ASCII 表值与声明 spec 逐字符全等"
+         (loop for k from 0 below 128 always (= (aref tbl k) (aref want k))))
+    (%ck "D %delimiter-p 与表一致（全 ASCII）"
+         (loop for k from 0 below 128
+               always (eq (cl-paren-fix::%delimiter-p (code-char k))
+                          (= (aref want k) 1))))
+    (%ck "D 非 ASCII 一律 NIL＝普通字符"
+         (loop for k in '(128 200 955 20013 65533)
+               never (cl-paren-fix::%delimiter-p (code-char k))))
+    ;; '.' 必须留在表外，否则 1.5 / foo.bar 会被当成点标记
+    (%ck "D #\\. 是构成字符（不在表内）" (not (cl-paren-fix::%delimiter-p #\.)))
+    ;; 穷举全 ASCII 单字符，期望值由规格独立推出（不参照实现）
+    (%ck "D 全 ASCII 单字符 balanced-p 与规格一致"
+         (loop for k from 0 below 128
+               for c = (code-char k)
+               for expect = (not (member c '(#\( #\) #\" #\|)))
+               always (eq (balanced-p (string c)) expect)))
+    (%ck "D 全 ASCII 单字符 scan-syntax 只在孤立 '.' 报错"
+         (loop for k from 0 below 128
+               for c = (code-char k)
+               for errs = (scan-syntax (string c))
+               always (if (char= c #\.)
+                          (equal errs '((:dot . 0)))
+                          (null errs))))))
+
 (defun %check-hook ()
   (format t "~&--- 检查+自动修复钩子层 ---~%")
   (let ((tmp (merge-pathnames "cl-paren-fix-check-tmp.lisp" (uiop:temporary-directory))))
@@ -341,6 +376,7 @@
   (%synthetic)
   (%midfile)
   (%syntax)
+  (%delims)
   (%corpus)
   (%mid-mutation)
   (%check-hook)
