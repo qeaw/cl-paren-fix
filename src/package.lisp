@@ -1,4 +1,4 @@
-;;;; package.lisp — cl-paren-fix 公共 API。
+;;;; package.lisp — cl-paren-fix public API.
 (defpackage #:cl-paren-fix
   (:use #:cl)
   (:export #:scan

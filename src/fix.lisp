@@ -1,18 +1,18 @@
-;;;; fix.lisp — parinfer 式 indent-mode 最小括号修复器。
-;;;; 策略：删行内多余 ')'（栈下溢）；顶层形式边界（结构行 indent0 且行首 col0 开括号）
-;;;; 闭合残留开括号于上一代码行末；**缩进回退边界**（结构行 indent <= 某未闭开括号的列）
-;;;; 同样闭合——中段缺闭括号据此补在缺陷处而非 EOF；EOF 补齐剩余。不做逐行 auto-close
-;;;; （真实 CL 缩进不规则，逐行 parinfer 会误删合法闭括号）。缩进回退候选须过「不增删除
-;;;; 既有闭括号、不增孤儿缩进形式」双闸，否则退回纯顶层候选（同列对齐绑定续行不是边界）。
-;;;; 修复前后以 %scan 门禁，复检仍不平衡则回退原文；字符串/块注释/竖线错误拒修。
+;;;; fix.lisp — parinfer-style indent-mode minimal paren repair.
+;;;; Strategy: delete extra ')' within lines (stack underflow); at top-level form boundaries (structural line, indent 0, opener at col 0)
+;;;; close leftover openers at the end of the previous code line; **dedent boundaries** (structural line indent <= column of some unclosed opener)
+;;;; close too — mid-file missing closers are thus repaired at the defect site rather than at EOF; EOF closes the remainder. No per-line auto-close
+;;;; (real CL indentation is irregular; per-line parinfer would wrongly delete legitimate closers). Dedent candidates must pass the double guard of
+;;;; "no more deletions of existing closers, no more orphan indented forms", else fall back to pure top-level candidates (same-column binding continuation lines are not boundaries).
+;;;; %scan gates before and after repair; if the re-check is still unbalanced, revert to the original text; string/block-comment/vertical-bar errors refuse repair.
 (in-package #:cl-paren-fix)
 
-;;; ---- 词法扫描：括号事件 + 每行元信息 ----
+;;; ---- Lexical scan: paren events + per-line metadata ----
 
 (defun %tokenize (text)
-  "返回 (values events lines nlines)。
-events: ((:open|:close abs-idx line-0 col-0) ...) 仅真括号。
-lines: 每行 (indent code-end starts-nonnormal-p has-code-p)，indent=-1 表示空行。"
+  "Return (values events lines nlines).
+events: ((:open|:close abs-idx line-0 col-0) ...) real parens only.
+lines: per line (indent code-end starts-nonnormal-p has-code-p); indent=-1 means a blank line."
   (let* ((n (length text))
          (i 0) (state 0) (depth 0)
          (line 0) (line-start 0)
@@ -98,14 +98,14 @@ lines: 每行 (indent code-end starts-nonnormal-p has-code-p)，indent=-1 表示
                (t (incf i)))))))
       (values (nreverse events) (nreverse lines) (1+ line)))))
 
-;;; ---- indent-mode 最小修复：生成插入/删除编辑 ----
+;;; ---- indent-mode minimal repair: generate insert/delete edits ----
 
 (defun %repair (events lines nlines &key (dedent t))
-  "返回 (values inserts deletes orphans)。inserts: (abs-idx . count)；deletes: abs-idx 列表；
-orphans: 「栈已空却仍出现 indent>0 的结构行开括号」次数——缩进回退提前闭合把后续
-合法形式挤成孤儿顶层形式的信号，供 fix-text 择优。
-dedent=t 时额外在「缩进回退边界」闭合（本行 indent <= 未闭开括号的列）；
-dedent=nil 退回纯顶层边界+EOF 策略，供 fix-text 做「不增删除、不增孤儿」对照。"
+  "Return (values inserts deletes orphans). inserts: (abs-idx . count); deletes: list of abs-idx;
+orphans: count of \"structural-line openers with indent>0 appearing while the stack is already empty\" — the signal that
+early closing at dedent boundaries squeezes subsequent legitimate forms into orphan top-level forms; used by fix-text to pick the better candidate.
+When dedent=t, also close at \"dedent boundaries\" (this line's indent <= column of an unclosed opener);
+when dedent=nil, fall back to the pure top-level-boundary + EOF strategy, for fix-text's \"no extra deletions, no extra orphans\" comparison."
   (let ((ev-by-line (make-array nlines :initial-element nil))
         (stack nil)
         (inserts nil)
@@ -162,7 +162,7 @@ dedent=nil 退回纯顶层边界+EOF 策略，供 fix-text 做「不增删除、
         (when k (loop repeat k do (write-char #\) o)))))))
 
 (defun %read-text (path)
-  "以 UTF-8 读取整个文件为字符串，保留原始换行（read-sequence，不做行规范化）。"
+  "Read the whole file as a string in UTF-8, preserving original newlines (read-sequence, no line normalization)."
   (with-open-file (s path :direction :input :external-format :utf-8)
     (with-output-to-string (o)
       (let ((buf (make-string 4096)))
@@ -170,24 +170,24 @@ dedent=nil 退回纯顶层边界+EOF 策略，供 fix-text 做「不增删除、
               while (plusp n)
               do (write-string buf o :end n))))))
 
-;;; ---- 对外接口 ----
+;;; ---- Public interface ----
 
 (defun fix-text (text)
-  "修复 CL 源码文本的括号不平衡。返回 (values fixed-text changes)。
-平衡输入原样返回 changes=NIL；含字符串/块注释/竖线错误→拒修（原文+SKIP 说明）；
-修复后复检仍不平衡→回退原文（FAIL 说明）。changes 为编辑描述列表供审阅。
-策略：删多余 ')'；顶层形式边界闭合；**缩进回退边界闭合**（结构行 indent <= 某未闭
-开括号的列 → 该开括号闭合于上一代码行末）；EOF 补齐剩余。缩进回退候选仅在
-「删除既有闭括号数」与「孤儿缩进形式数」都不超过纯顶层候选时采纳——作者写出的
-闭括号比缩进更可信，且同列对齐的绑定续行（如 (let* ((a 1) 换行后同列的 (b 2))）
-不是边界，提前闭合会把缺口就地吸收、把后续合法形式挤成孤儿顶层形式。
-能力边界：末尾闭括号数量错误保证精确还原；中段少闭括号按缩进边界推断，
-仍不保证恢复原意图结构，修复后须审阅 diff。"
+  "Repair paren imbalance in CL source text. Return (values fixed-text changes).
+Balanced input is returned as-is with changes=NIL; string/block-comment/vertical-bar errors → refuse repair (original text + SKIP note);
+if the post-repair re-check is still unbalanced → revert to the original text (FAIL note). changes is a list of edit descriptions for review.
+Strategy: delete extra ')'; close at top-level form boundaries; **close at dedent boundaries** (structural line indent <= column of some unclosed
+opener → that opener is closed at the end of the previous code line); EOF closes the remainder. A dedent candidate is adopted only when both
+its \"deletions of existing closers\" and its \"orphan indented forms\" counts are no greater than the pure top-level candidate's — closers the author wrote
+are more trustworthy than indentation, and same-column binding continuation lines (e.g. (let* ((a 1) followed by (b 2)) at the same column on the next line)
+are not boundaries; closing early would absorb the gap in place and squeeze subsequent legitimate forms into orphan top-level forms.
+Capability limits: wrong closer counts at the end are guaranteed to be restored exactly; mid-file missing closers are inferred from indentation boundaries,
+with no guarantee of recovering the originally intended structure — review the diff after repair."
   (let ((errs (%scan text)))
     (cond
       ((null errs) (values text nil))
       ((some (lambda (e) (member (car e) '(:string :block :bar))) errs)
-       (values text (list "SKIP: 字符串/块注释/竖线错误须手工修")))
+       (values text (list "SKIP: string/block-comment/vertical-bar errors must be fixed by hand")))
       (t
        (multiple-value-bind (events lines nlines) (%tokenize text)
          (declare (ignore nlines))
@@ -200,15 +200,15 @@ dedent=nil 退回纯顶层边界+EOF 策略，供 fix-text 做「不增删除、
                 (deletes (second (if use-dedent cand base)))
                 (fixed (%apply-edits text inserts deletes)))
            (if (%scan fixed)
-               (values text (list "FAIL: 修复后复检仍不平衡，回退原文"))
+               (values text (list "FAIL: re-check after repair still unbalanced; reverted to original text"))
                (values fixed
                        (append (mapcar (lambda (p) (format nil "INSERT ~D ')' @~D" (cdr p) (car p)))
                                        inserts)
                                (mapcar (lambda (i) (format nil "DELETE ')' @~D" i)) deletes))))))))))
 
 (defun fix-file (path &key dry-run)
-  "读文件→修复→（非 dry-run 且有改动时）UTF-8 写回。返回 (values changed-p changes)。
-dry-run=t 只预览不写盘。"
+  "Read file → repair → (when not dry-run and changed) write back in UTF-8. Return (values changed-p changes).
+dry-run=t previews only, without writing to disk."
   (let ((text (%read-text path)))
     (multiple-value-bind (fixed changes) (fix-text text)
       (let ((changed (not (string= fixed text))))

@@ -92,7 +92,7 @@ The system has no dependencies, so it loads without pulling anything else.
 (cl-paren-fix:scan "(if 1 2 3 4)")        ; => NIL   balanced
 (cl-paren-fix:scan-syntax "(if 1 2 3 4)") ; => NIL   reads fine
 (cl-paren-fix:scan-forms "(if 1 2 3 4)")
-;; => ((:ARITY 0 "IF 至多需要 3 个参数，实际 4 个"))
+;; => ((:ARITY 0 "IF takes at most 3 arguments, got 4"))
 ;; => 0                                    (second value: forms skipped for #.)
 (cl-paren-fix:scan-forms "(defun f (x) (+ x 1))") ; => NIL  0
 

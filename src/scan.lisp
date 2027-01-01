@@ -1,11 +1,11 @@
-;;;; scan.lisp — CL 感知括号/字符串/注释扫描器（与检查器同源状态机，自包含）。
-;;;; 状态: 0 normal 1 line-comment 2 nested #| |# 3 string 4 |bar|。仅 ( ) 是定界符。
+;;;; scan.lisp — CL-aware paren/string/comment scanner (same state machine as the checker, self-contained).
+;;;; States: 0 normal 1 line-comment 2 nested #| |# 3 string 4 |bar|. Only ( ) are delimiters.
 (in-package #:cl-paren-fix)
 
 (defun %scan (text)
-  "返回错误列表 ((kind . index) ...)。kind: :extra :unclosed :string :block :bar。
-:extra=多余 ')'；:unclosed=到 EOF 仍未闭合的 '('（最内层在前）；
-:string/:block/:bar=对应结构未闭合。平衡输入返回 NIL。"
+  "Return an error list ((kind . index) ...). kind: :extra :unclosed :string :block :bar.
+:extra = extra ')'; :unclosed = '(' still open at EOF (innermost first);
+:string/:block/:bar = the corresponding construct is unclosed. Balanced input returns NIL."
   (declare (optimize (speed 3) (safety 1)) (type string text))
   (let ((n (length text))
         (i 0)
@@ -20,8 +20,8 @@
         (let ((c (schar text i)))
           (cond
             ((= state 0)
-             ;; 字符键 case 是双实现折中：vs v0.4.0 的 char= 链 SBCL 403→359 / LW 468→401；
-             ;; 查表分派虽 SBCL 284 更快，但 LW 退化到 675，故表只用于 %token-end 定界符判定。
+             ;; Character-keyed case is a two-implementation compromise: vs v0.4.0's char= chain, SBCL 403→359 / LW 468→401;
+             ;; table dispatch is faster on SBCL (284) but LW regresses to 675, so the table is only used for %token-end delimiter checks.
              (case c
                (#\; (setf state 1) (incf i))
                (#\#
@@ -75,10 +75,10 @@
       (nreverse errors))))
 
 (defun scan (text)
-  "扫描 CL 源码文本，返回错误列表 ((kind . index) ...)；平衡返回 NIL。
-kind ∈ :extra :unclosed :string :block :bar。index 为 0 基字符偏移。"
+  "Scan CL source text; return an error list ((kind . index) ...); NIL when balanced.
+kind ∈ :extra :unclosed :string :block :bar. index is a 0-based character offset."
   (%scan text))
 
 (defun balanced-p (text)
-  "文本括号/字符串/注释是否全部闭合（无错误）。"
+  "Whether all parens/strings/comments in the text are closed (no errors)."
   (null (%scan text)))

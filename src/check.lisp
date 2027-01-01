@@ -1,7 +1,7 @@
-;;;; check.lisp — 括弧检查器 + 编辑器钩子 + 检查失败自动修复层（库内单一实现）。
-;;;; CLI:  (cl-paren-fix:main) 配合 --script 参数 FILE.lisp|DIR ... 或 --hook。
-;;;; Hook: stdin 收 Qoder PostToolUse JSON；失败 exit 2 + stderr 反馈（含 AUTOFIXED diff）。
-;;;; 复用 scan.lisp 的 %scan 与 fix.lisp 的 fix-text / 精确 %read-text，无外部依赖。
+;;;; check.lisp — paren checker + editor hook + auto-repair layer for check failures (single in-library implementation).
+;;;; CLI:  (cl-paren-fix:main) with the --script argument FILE.lisp|DIR ... or --hook.
+;;;; Hook: reads Qoder PostToolUse JSON from stdin; on failure exit 2 + stderr feedback (incl. AUTOFIXED diff).
+;;;; Reuses %scan from scan.lisp and fix-text / exact %read-text from fix.lisp; no external dependencies.
 (in-package #:cl-paren-fix)
 
 (defparameter *lisp-exts* '("lisp" "asd" "lsp" "cl"))
@@ -25,25 +25,25 @@
          (line (string-trim '(#\Space #\Tab #\Return) (subseq text from to))))
     (if (> (length line) 100) (concatenate 'string (subseq line 0 100) "...") line)))
 
-(defun %kind-zh (kind)
+(defun %kind-label (kind)
   (ecase kind
-    (:extra "多余的 ')'")
-    (:unclosed "未闭合的 '('（到文件末尾仍未关闭，最内层在前）")
-    (:string "字符串未闭合（缺少收尾双引号）")
-    (:block "块注释 #| 未闭合（缺少 |#）")
-    (:bar "竖线符号 | 未闭合")
-    (:dot "点上下文非法（孤立点 / 一层多点 / 点前无元素 / 点后无元素或多于一个元素）")
-    (:label "#n# 引用了未定义的 #n= 标签（标签作用域限于同一顶层形式）")
-    (:read "宿主 reader 读入失败（包不存在 / 读宏缺失 / 数字语法错等）")
-    (:arity "参数个数不符合该运算符的契约")
-    (:lambda-list "lambda 列表非法（参数形状 / 关键字顺序 / 重名 / 不可绑定符号）")
-    (:binding "绑定列表或子句形状非法")
-    (:shape "形式结构非法")))
+    (:extra "extra ')'")
+    (:unclosed "unclosed '(' (still open at end of file; innermost first)")
+    (:string "unterminated string (missing closing double quote)")
+    (:block "unterminated block comment #| (missing |#)")
+    (:bar "unterminated vertical-bar symbol |")
+    (:dot "illegal dot context (orphan dot / multiple dots at one level / no element before the dot / no element or more than one element after the dot)")
+    (:label "#n# references an undefined #n= label (label scope is limited to the same top-level form)")
+    (:read "host reader failed (missing package / missing read macro / bad number syntax, etc.)")
+    (:arity "argument count violates this operator's contract")
+    (:lambda-list "illegal lambda list (parameter shape / keyword order / duplicate names / unbindable symbol)")
+    (:binding "illegal binding list or clause shape")
+    (:shape "illegal form structure")))
 
 (defun format-errors (path text errors &optional (header "LISP-PAREN-FAIL"))
-  "把扫描错误格式化为多行反馈文本（含行:列与代码片段）。header 可指定首行标记。
-前两层错误是 (kind . index)；第三层（scan-forms）是 (kind index detail)，
-多出的 detail 另起一行输出。两种形状可混在同一列表里。"
+  "Format scan errors as multi-line feedback text (with line:col and code snippet). HEADER sets the first-line marker.
+First-two-layer errors are (kind . index); third-layer (scan-forms) errors are (kind index detail),
+with the extra detail printed on its own line. Both shapes may be mixed in the same list."
   (let ((starts (%line-starts text)))
     (with-output-to-string (o)
       (format o "~a ~a~%" header path)
@@ -52,7 +52,7 @@
               (detail (and (consp (cdr e)) (third e))))
           (multiple-value-bind (ln col) (%line-col starts idx)
             (format o "  ~a @ ~d:~d  | ~a~%"
-                    (%kind-zh (car e)) ln col (%snippet text starts ln))
+                    (%kind-label (car e)) ln col (%snippet text starts ln))
             (when detail (format o "      → ~a~%" detail))))))))
 
 (defun %read-normalized (path)
@@ -79,18 +79,18 @@
   (if (> (length s) 120) (concatenate 'string (subseq s 0 120) "...") s))
 
 (defun %diff-lines (orig fixed)
-  "括号增删不改变行结构，逐行对齐输出 -/+ diff。"
+  "Paren insertions/deletions do not change line structure; emit an aligned line-by-line -/+ diff."
   (let ((a (%split-lines orig)) (b (%split-lines fixed))
         (o (make-string-output-stream)))
     (when (/= (length a) (length b))
-      (format o "  (行数变化，请整文件审查)~%"))
+      (format o "  (line count changed; review the whole file)~%"))
     (loop for x in a for y in b for n from 1 do
       (unless (string= x y)
         (format o "  @line ~d:~%    - ~a~%    + ~a~%" n (%clip x) (%clip y))))
     (get-output-stream-string o)))
 
 (defun lisp-file-p (path)
-  "路径后缀是否属 Lisp 源文件（lisp/asd/lsp/cl）。"
+  "Whether the path's extension belongs to a Lisp source file (lisp/asd/lsp/cl)."
   (member (string-downcase (or (pathname-type path) "")) *lisp-exts* :test #'string=))
 
 (defun %dir-p (a)
@@ -116,10 +116,11 @@
     (nreverse paths)))
 
 (defun check-file (path &key forms)
-  "读文件（行规范化）扫描，返回 (values errors text)。
-errors 含两层：括号/字符串/注释闭合（%scan）+ 读语法（%scan-syntax）。
-:forms t 额外追加第三层形式语法契约错误（opt-in，默认关闭）；仅在前两层
-干净时才读入形式——不平衡文本读入必然失败，追加只会产生噪声。"
+  "Read the file (newline-normalized) and scan; return (values errors text).
+errors covers two layers: paren/string/comment closure (%scan) + read syntax (%scan-syntax).
+:forms t additionally appends third-layer form-syntax contract errors (opt-in, off by default);
+forms are only read when the first two layers are clean — reading unbalanced text always fails,
+so appending would only add noise."
   (let ((text (%read-normalized path)))
     (let ((errors (append (%scan text) (%scan-syntax text))))
       (values (if (and forms (null errors))
@@ -128,12 +129,15 @@ errors 含两层：括号/字符串/注释闭合（%scan）+ 读语法（%scan-s
               text))))
 
 (defun check-and-fix (path &key forms)
-  "返回 (values status body)。status: :ok / :fixed / :fail；body 为反馈文本（:ok 时 NIL）。
-检查失败且仅括号错误时调 fix-text 自动修复写盘→复查；复查通过回 :fixed + diff 供审查；
-拒修/修复失败/复查失败均保留或还原原文回 :fail。
-读语法错（:dot/:label）与字符串/块注释同策略：只报告、不自动修复，一律 :fail。
-:forms t 时（opt-in，默认关闭）前两层干净后再走第三层形式语法契约；
-第三层错误同样只报告不修复，回 :fail + LISP-FORM-FAIL。默认路径与旧版逐字节一致。"
+  "Return (values status body). status: :ok / :fixed / :fail; body is feedback text (NIL on :ok).
+On check failure with paren-only errors, call fix-text to auto-repair, write to disk, then re-check;
+if the re-check passes, return :fixed + diff for review;
+repair refused / repair failed / re-check failed all keep or restore the original and return :fail.
+Read-syntax errors (:dot/:label) follow the same policy as strings/block comments: report-only,
+never auto-repair, always :fail.
+With :forms t (opt-in, off by default), run the third-layer form-syntax contract once the first two
+layers are clean; third-layer errors are likewise report-only, never auto-repaired, returning
+:fail + LISP-FORM-FAIL. The default path is byte-for-byte identical to the old version."
   (let* ((orig (%read-text path))
          (errors (%scan orig))
          (syntax (%scan-syntax orig)))
@@ -144,7 +148,7 @@ errors 含两层：括号/字符串/注释闭合（%scan）+ 读语法（%scan-s
              (values :fail
                      (concatenate 'string
                                   (format-errors path orig form-errs "LISP-FORM-FAIL")
-                                  "形式语法契约错误不自动修复（意图无法安全推断），请手动修正后重试。"
+                                  "Form-syntax contract errors are not auto-repaired (intent cannot be safely inferred); fix them manually and retry."
                                   '(#\Newline)))
              (values :ok nil))))
       (syntax
@@ -152,37 +156,37 @@ errors 含两层：括号/字符串/注释闭合（%scan）+ 读语法（%scan-s
                (concatenate 'string
                             (format-errors path orig syntax "LISP-SYNTAX-FAIL")
                             (if errors (format-errors path orig errors) "")
-                            "读语法错误不自动修复（无法安全推断意图），请手动修正后重试。"
+                            "Read-syntax errors are not auto-repaired (intent cannot be safely inferred); fix them manually and retry."
                             '(#\Newline))))
       (t
        (let ((base (concatenate 'string (format-errors path orig errors)
-                                "请修复括弧/字符串/注释闭合后重试。" '(#\Newline))))
+                                "Fix paren/string/comment closure and retry." '(#\Newline))))
          (multiple-value-bind (fixed changes) (fix-text orig)
            (cond
              ((or (null changes)
                   (some (lambda (c) (or (search "SKIP" c) (search "FAIL" c))) changes))
               (values :fail (concatenate 'string base
-                                         "（自动修复拒修/失败，保留原文。）" '(#\Newline))))
+                                         "(Auto-repair refused/failed; original preserved.)" '(#\Newline))))
              ((%scan fixed)
               (values :fail (concatenate 'string base
-                                         "（自动修复后仍不平衡，保留原文。）" '(#\Newline))))
+                                         "(Still unbalanced after auto-repair; original preserved.)" '(#\Newline))))
              (t
               (%write-exact path fixed)
               (if (%scan (%read-text path))
                   (progn (%write-exact path orig)
                          (values :fail (concatenate 'string base
-                                                    "（写盘复查失败，已还原原文。）" '(#\Newline))))
+                                                    "(Post-write re-check failed; original restored.)" '(#\Newline))))
                   (values :fixed
                           (with-output-to-string (o)
                             (format o "LISP-PAREN-AUTOFIXED ~a~%" path)
-                            (format o "  检查失败→cl-paren-fix 自动修复已写盘→复查通过（括弧已平衡）。~%")
-                            (format o "  编辑: ~{~a~^; ~}~%" changes)
-                            (format o "  diff（仅括号增删）:~%")
+                            (format o "  Check failed → cl-paren-fix auto-repair written to disk → re-check passed (parens balanced).~%")
+                            (format o "  Edits: ~{~a~^; ~}~%" changes)
+                            (format o "  diff (paren insertions/deletions only):~%")
                             (write-string (%diff-lines orig fixed) o)
-                            (format o "  请审查 diff 的语义意图；中段缺闭括号只保证平衡，结构不符预期请手动调整。~%"))))))))))))
+                            (format o "  Review the diff for semantic intent; a mid-file missing closer only guarantees balance — adjust manually if the structure differs from what you expect.~%"))))))))))))
 
 (defun json-string (json key)
-  "从 JSON 文本里抽取 \"key\" 对应的字符串值（仅处理单字段，含基本转义）。"
+  "Extract the string value for \"key\" from JSON text (single field only, with basic escapes)."
   (let ((pat (concatenate 'string "\"" key "\"")))
     (let ((k (search pat json)))
       (when k
@@ -250,8 +254,8 @@ errors 含两层：括号/字符串/注释闭合（%scan）+ 读语法（%scan-s
               (incf checked)
               (cond (errors
                      (incf failed)
-                     ;; 第三层错误是三元列表 (kind index detail)，前两层是点对。
-                     ;; check-file 只在前两层干净时追加第三层，故不会混形。
+                     ;; Third-layer errors are three-element lists (kind index detail); the first two layers are dotted pairs.
+                     ;; check-file only appends the third layer when the first two are clean, so the shapes never mix.
                      (write-string
                       (format-errors p text errors
                                      (if (consp (cdr (first errors)))
@@ -260,7 +264,7 @@ errors 含两层：括号/字符串/注释闭合（%scan）+ 读语法（%scan-s
                     (t (format t "OK ~a~%" p))))
           (error (e) (format t "SKIP ~a: ~a~%" p e))))
       (format t "== ~d files checked, ~d failed~a ==~%" checked failed
-              (if forms " (含第三层形式契约)" ""))
+              (if forms " (incl. third-layer form contract)" ""))
       (%exit (if (zerop failed) 0 1)))))
 
 (defun %user-args ()
@@ -269,7 +273,7 @@ errors 含两层：括号/字符串/注释闭合（%scan）+ 读语法（%scan-s
   #-(or sbcl lispworks) nil)
 
 (defun main ()
-  "CLI/钩子入口：--hook 走钩子，否则检查 FILE/DIR 参数。"
+  "CLI/hook entry: --hook runs the hook; otherwise check the FILE/DIR arguments."
   (let ((args (%user-args)))
     (if (member "--hook" args :test #'string=)
         (%hook)

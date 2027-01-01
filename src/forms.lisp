@@ -1,23 +1,23 @@
-;;;; forms.lisp — 第三层「形式语法契约」检查（opt-in，默认关闭）。
-;;;; 三层职责边界：
-;;;;   一 scan        括号 / 字符串 / 注释闭合       纯词法、零环境态、可自动修复
-;;;;   二 scan-syntax 点上下文 / #n= #n# 标签         纯词法、零环境态、只报告
-;;;;   三 scan-forms  特殊形式与标准宏的参数契约      宿主 reader 读入后走契约、只报告
-;;;; 本层与前两层完全解耦：不改 scan / scan-syntax / fix-text 的任何语义；
-;;;; check-file / check-and-fix 默认不调用本层（须显式 :forms t 或 CLI --forms）。
-;;;; 与第二层不同，本层不可避免地依赖环境态（包是否存在、宏是否已加载、*readtable*），
-;;;; 故只作 opt-in 诊断，绝不参与自动修复。
+;;;; forms.lisp — layer 3 "form-syntax contract" checks (opt-in, off by default).
+;;;; Responsibility boundaries of the three layers:
+;;;;   1 scan        paren / string / comment closure   purely lexical, zero environment state, auto-repairable
+;;;;   2 scan-syntax dot context / #n= #n# labels       purely lexical, zero environment state, report-only
+;;;;   3 scan-forms  argument contracts of special forms and standard macros   checked after the host reader reads them, report-only
+;;;; This layer is fully decoupled from the first two: no semantics of scan / scan-syntax / fix-text change;
+;;;; check-file / check-and-fix do not call it by default (explicit :forms t or CLI --forms is required).
+;;;; Unlike layer 2, this layer inevitably depends on environment state (whether packages exist, whether macros are loaded, *readtable*),
+;;;; so it is an opt-in diagnostic only and never participates in auto-repair.
 ;;;;
-;;;; 安全与确定性措施：
-;;;;   *read-eval* 绑 NIL —— 绝不执行被检文本里的 #.；含 #. 的形式跳过而非报错。
-;;;;   读入用一次性 scratch 包 —— 不把文本里的符号 intern 进用户当前包。
-;;;;   不做 macroexpand —— defun/when 本身是宏，展开后再查会吞掉错误；
-;;;;   lambda 展开成 (function (lambda ...)) 会无限再展开。契约一律查原始形式。
-;;;;   未知宏 / 未知特殊形式一律不下钻（语法未知，宁漏不假）。
-;;;;   深度上限 200、节点预算 200000，病态输入不会挂死。
+;;;; Safety and determinism measures:
+;;;;   *read-eval* bound to NIL -- never executes #. in the checked text; forms containing #. are skipped, not reported.
+;;;;   Reading uses a one-shot scratch package -- symbols from the text are never interned into the user's current package.
+;;;;   No macroexpand -- defun/when are themselves macros; checking after expansion would swallow errors;
+;;;;   lambda expands into (function (lambda ...)), which re-expands forever. Contracts always check the original form.
+;;;;   Unknown macros / unknown special forms are never descended into (syntax unknown; prefer false negatives over false positives).
+;;;;   Depth cap 200, node budget 200000: pathological input cannot hang.
 (in-package #:cl-paren-fix)
 
-;;; ---- 上下文与报告 ----
+;;; ---- context and reporting ----
 
 (defstruct %fctx
   (errors nil :type list)
@@ -25,7 +25,7 @@
   (budget 200000 :type fixnum)
   (descend t))
 
-;;; 遍历器互相递归，先前向声明消除编译期「未定义函数」告警。
+;;; The walkers are mutually recursive; forward declarations silence compile-time "undefined function" warnings.
 (declaim (ftype (function (t %fctx fixnum &optional t) t) %walk))
 (declaim (ftype (function (list %fctx fixnum) t) %walk-body))
 (declaim (ftype (function (t %fctx fixnum) t) %walk-template))
@@ -48,7 +48,7 @@
         (%fctx-errors ctx)))
 
 (defun %proper-list-p (x &optional (limit 100000))
-  "真列表判定，带步数上限（循环结构不会挂死）。"
+  "Proper-list test with a step cap (circular structures cannot hang)."
   (loop for tail = x then (cdr tail)
         for k from 0 below limit
         while (consp tail)
@@ -57,66 +57,66 @@
 (defun %arity (ctx op args min max)
   (let ((n (length args)))
     (cond ((< n min)
-           (%ferr ctx :arity "~A 至少需要 ~D 个参数，实际 ~D 个" op min n) nil)
+           (%ferr ctx :arity "~A requires at least ~D arguments, got ~D" op min n) nil)
           ((and max (> n max))
-           (%ferr ctx :arity "~A 至多需要 ~D 个参数，实际 ~D 个" op max n) nil)
+           (%ferr ctx :arity "~A takes at most ~D arguments, got ~D" op max n) nil)
           (t t))))
 
 (defun %plain-sym (ctx x what)
   (or (symbolp x)
-      (progn (%ferr ctx :shape "~A 必须是符号，实际 ~S" what (%clip-form x)) nil)))
+      (progn (%ferr ctx :shape "~A must be a symbol, got ~S" what (%clip-form x)) nil)))
 
 (defun %fname (ctx x)
   (or (symbolp x)
       (and (consp x) (eq (first x) 'setf) (symbolp (second x)) (null (cddr x)))
-      (progn (%ferr ctx :shape "函数名必须是符号或 (setf 符号)，实际 ~S"
+      (progn (%ferr ctx :shape "function name must be a symbol or (setf symbol), got ~S"
                     (%clip-form x))
              nil)))
 
 (defun %sym (ctx x what)
-  "可绑定符号：排除关键字 / T / NIL / lambda 关键字 / 已定义常量。
-双实现实测：LW 直接报错，SBCL 记入编译单元但不重新信号化——两者都视为错误。"
+  "Bindable symbol: excludes keywords / T / NIL / lambda keywords / defined constants.
+Tested on both implementations: LW signals an error directly; SBCL records it in the compilation unit but does not re-signal -- both count as errors."
   (or (and (symbolp x) (not (keywordp x)) (not (null x)) (not (eq x t))
            (not (member x lambda-list-keywords)) (not (constantp x)))
-      (progn (%ferr ctx :shape "~A 必须是可绑定的符号，实际 ~S" what (%clip-form x))
+      (progn (%ferr ctx :shape "~A must be a bindable symbol, got ~S" what (%clip-form x))
              nil)))
 
-;;; ---- lambda 列表校验 ----
+;;; ---- lambda list validation ----
 
 (defun %ll (ctx ll mode &optional (depth 0))
-  "校验 lambda 列表。mode ∈ :ordinary（defun/lambda/flet）
-:macro（defmacro/macrolet/destructuring-bind/deftype，允许 &whole &environment
-&body、嵌套解构与点列表尾部）:generic（defgeneric/defmethod，必需参数可为
-(变量 特化子)）。返回 T/NIL；错误以 :lambda-list 报告。宁宽勿严：拿不准的一律放行。"
+  "Validate a lambda list. mode is :ordinary (defun/lambda/flet),
+:macro (defmacro/macrolet/destructuring-bind/deftype; allows &whole &environment
+&body, nested destructuring and dotted-list tails), or :generic (defgeneric/defmethod;
+required parameters may be (var specializer)). Returns T/NIL; errors are reported as :lambda-list. Lenient rather than strict: anything uncertain passes."
   (when (>= depth 50)
-    (%ferr ctx :lambda-list "lambda 列表嵌套过深（>50 层）")
+    (%ferr ctx :lambda-list "lambda list nested too deeply (>50 levels)")
     (return-from %ll nil))
   (let ((state 0) (rest-left 0) (names nil) (ok t) (steps 0) (tail ll))
-    ;; state: 0 必需 1 &optional 2 &rest/&body 3 &key 4 &aux
+    ;; state: 0 required 1 &optional 2 &rest/&body 3 &key 4 &aux
     (labels ((bad (fmt &rest args)
                (setf ok nil) (apply #'%ferr ctx :lambda-list fmt args))
              (collect (x) (when (and (symbolp x) (/= state 4)) (push x names)))
              (var (x)
-               (cond ((symbolp x) (collect x) (%sym ctx x "lambda 参数"))
+               (cond ((symbolp x) (collect x) (%sym ctx x "lambda parameter"))
                      ((and (eq mode :macro) (consp x)) (%ll ctx x :macro (1+ depth)))
-                     (t (bad "非法 lambda 参数 ~S" (%clip-form x)) nil)))
+                     (t (bad "invalid lambda parameter ~S" (%clip-form x)) nil)))
              (entry (x lo hi)
                (cond
-                 ((symbolp x) (collect x) (%sym ctx x "lambda 参数"))
+                 ((symbolp x) (collect x) (%sym ctx x "lambda parameter"))
                  ((and (%proper-list-p x) (<= lo (length x) hi))
                   (let ((head (first x)))
-                    (cond ((symbolp head) (collect head) (%sym ctx head "lambda 参数"))
-                          ;; &key ((:关键字 变量) 初值 supplied-p)：须先于嵌套解构判定
+                    (cond ((symbolp head) (collect head) (%sym ctx head "lambda parameter"))
+                          ;; &key ((:keyword variable) init supplied-p): must be tested before nested destructuring
                           ((and (= state 3) (%proper-list-p head) (= (length head) 2)
                                 (keywordp (first head)))
-                           (collect (second head)) (%sym ctx (second head) "lambda 参数"))
+                           (collect (second head)) (%sym ctx (second head) "lambda parameter"))
                           ((and (eq mode :macro) (consp head))
                            (%ll ctx head :macro (1+ depth)))
-                          (t (bad "非法 lambda 参数 ~S" (%clip-form x)) nil)))
+                          (t (bad "invalid lambda parameter ~S" (%clip-form x)) nil)))
                   (when (and (= (length x) 3) (third x))
-                    (collect (third x)) (%sym ctx (third x) "supplied-p 参数"))
+                    (collect (third x)) (%sym ctx (third x) "supplied-p parameter"))
                   t)
-                 (t (bad "非法 lambda 参数 ~S" (%clip-form x)) nil))))
+                 (t (bad "invalid lambda parameter ~S" (%clip-form x)) nil))))
       (loop while (and (consp tail) (< steps 10000)) do
         (incf steps)
         (let ((x (car tail)))
@@ -124,159 +124,159 @@
             ((and (symbolp x) (member x lambda-list-keywords))
              (case x
                (&allow-other-keys
-                (unless (= state 3) (bad "&allow-other-keys 只能出现在 &key 段内")))
+                (unless (= state 3) (bad "&allow-other-keys may only appear inside the &key section")))
                ((&whole &environment)
                 (cond ((not (eq mode :macro))
-                       (bad "~A 只在宏 lambda 列表中合法" x))
-                      ((null (cdr tail)) (bad "~A 之后缺少参数" x))
+                       (bad "~A is only legal in macro lambda lists" x))
+                      ((null (cdr tail)) (bad "~A is missing its parameter" x))
                       (t (var (second tail)) (setf tail (cdr tail)))))
                (t
                 (let ((ns (case x
                             (&optional 1) (&rest 2) (&body 2) (&key 3) (&aux 4)
                             (t nil))))
-                  (cond ((null ns) (bad "未知 lambda 关键字 ~A" x))
-                        ((< ns state) (bad "lambda 关键字 ~A 顺序错（出现在更后的段之后）" x))
-                        ((= ns state) (bad "lambda 关键字 ~A 重复" x))
+                  (cond ((null ns) (bad "unknown lambda keyword ~A" x))
+                        ((< ns state) (bad "lambda keyword ~A out of order (appears after a later section)" x))
+                        ((= ns state) (bad "duplicate lambda keyword ~A" x))
                         (t (setf state ns
                                  rest-left (if (= ns 2) 1 0))))))))
             ((= state 2)
              (cond ((plusp rest-left) (var x) (decf rest-left))
-                   (t (bad "&rest/&body 之后只能有一个参数，多余 ~S" (%clip-form x)))))
+                   (t (bad "only one parameter may follow &rest/&body, extra ~S" (%clip-form x)))))
             ((= state 0)
              (cond ((and (eq mode :generic) (%proper-list-p x) (= (length x) 2))
-                    (collect (first x)) (%sym ctx (first x) "lambda 参数"))
+                    (collect (first x)) (%sym ctx (first x) "lambda parameter"))
                    (t (var x))))
             ((= state 1) (entry x 1 3))
             ((= state 3) (entry x 1 3))
             (t (entry x 1 2))))
         (setf tail (cdr tail)))
-      (cond ((>= steps 10000) (bad "lambda 列表过长或为循环结构"))
-            ;; 宏 lambda 列表允许点列表尾部（(a . b) 解构），其余模式必须真列表
+      (cond ((>= steps 10000) (bad "lambda list too long or circular"))
+            ;; macro lambda lists allow a dotted-list tail ((a . b) destructuring); other modes require a proper list
             (tail (if (eq mode :macro)
                       (var tail)
-                      (bad "lambda 列表必须是真列表，实际 ~S" (%clip-form ll)))))
+                      (bad "lambda list must be a proper list, got ~S" (%clip-form ll)))))
       (let ((seen (make-hash-table :test 'eq)))
         (dolist (n names)
           (if (gethash n seen)
-              (bad "lambda 参数重名：~A" n)
+              (bad "duplicate lambda parameter name: ~A" n)
               (setf (gethash n seen) t))))
       ok)))
 
-;;; ---- 绑定列表校验 ----
+;;; ---- binding list validation ----
 
 (defun %dup-check (ctx names what)
-  "并行绑定里的重名是缺陷（实测 LW 对 do、SBCL 对 flet/labels/macrolet 告警）。
-顺序绑定（let*/do*/prog*）的重名是合法的逐层遮蔽，不在此检查。"
+  "Duplicate names in parallel bindings are a defect (observed: LW warns for do, SBCL for flet/labels/macrolet).
+Duplicates in sequential bindings (let*/do*/prog*) are legal successive shadowing and are not checked here."
   (let ((seen (make-hash-table :test 'eq)))
     (dolist (n names)
       (when (symbolp n)
         (if (gethash n seen)
-            (%ferr ctx :binding "~A 重名：~A" what n)
+            (%ferr ctx :binding "duplicate ~A: ~A" what n)
             (setf (gethash n seen) t))))))
 
 (defun %let-bindings (ctx bindings &optional (parallel t))
   (unless (%proper-list-p bindings)
-    (%ferr ctx :binding "let 绑定列表必须是真列表，实际 ~S" (%clip-form bindings))
+    (%ferr ctx :binding "let binding list must be a proper list, got ~S" (%clip-form bindings))
     (return-from %let-bindings nil))
   (let ((names nil))
     (dolist (b bindings)
-      (cond ((symbolp b) (push b names) (%sym ctx b "let 绑定名"))
+      (cond ((symbolp b) (push b names) (%sym ctx b "let binding name"))
             ((and (%proper-list-p b) (<= 1 (length b) 2))
-             (push (first b) names) (%sym ctx (first b) "let 绑定名"))
-            (t (%ferr ctx :binding "非法 let 绑定 ~S（应为符号或 (符号 [初值])）"
+             (push (first b) names) (%sym ctx (first b) "let binding name"))
+            (t (%ferr ctx :binding "invalid let binding ~S (expected a symbol or (symbol [init]))"
                       (%clip-form b)))))
-    (when parallel (%dup-check ctx names "let 绑定名"))))
+    (when parallel (%dup-check ctx names "let binding name"))))
 
 (defun %fn-bindings (ctx bindings mode depth)
-  "flet / labels / macrolet 的局部定义：(名字 lambda列表 . 体)。"
+  "Local definitions for flet / labels / macrolet: (name lambda-list . body)."
   (unless (%proper-list-p bindings)
-    (%ferr ctx :binding "局部定义列表必须是真列表，实际 ~S" (%clip-form bindings))
+    (%ferr ctx :binding "local definition list must be a proper list, got ~S" (%clip-form bindings))
     (return-from %fn-bindings nil))
   (let ((names nil))
     (dolist (b bindings)
       (cond ((not (%proper-list-p b))
-             (%ferr ctx :binding "局部定义必须是真列表 (名字 lambda列表 . 体)：~S"
+             (%ferr ctx :binding "local definition must be a proper list (name lambda-list . body): ~S"
                     (%clip-form b)))
             ((< (length b) 2)
-             (%ferr ctx :binding "局部定义缺少 lambda 列表：~S" (%clip-form b)))
+             (%ferr ctx :binding "local definition is missing its lambda list: ~S" (%clip-form b)))
             (t (push (first b) names)
                (if (eq mode :macro)
-                   (%plain-sym ctx (first b) "宏名")
+                   (%plain-sym ctx (first b) "macro name")
                    (%fname ctx (first b)))
                (%ll ctx (second b) mode)
                (%walk-body (cddr b) ctx depth))))
-    (%dup-check ctx names "局部定义名")))
+    (%dup-check ctx names "local definition name")))
 
 (defun %var-list (ctx vars what)
   (unless (%proper-list-p vars)
-    (%ferr ctx :binding "~A 必须是真列表，实际 ~S" what (%clip-form vars))
+    (%ferr ctx :binding "~A must be a proper list, got ~S" what (%clip-form vars))
     (return-from %var-list nil))
   (dolist (v vars) (%sym ctx v what)))
 
 (defun %do-bindings (ctx bindings depth &optional (parallel t))
-  "do/do* 绑定：符号 或 (变量 [初值 [步进]])。"
+  "do/do* bindings: a symbol or (var [init [step]])."
   (unless (%proper-list-p bindings)
-    (%ferr ctx :binding "do 绑定列表必须是真列表，实际 ~S" (%clip-form bindings))
+    (%ferr ctx :binding "do binding list must be a proper list, got ~S" (%clip-form bindings))
     (return-from %do-bindings nil))
   (let ((names nil))
     (dolist (b bindings)
-      (cond ((symbolp b) (push b names) (%sym ctx b "do 绑定名"))
+      (cond ((symbolp b) (push b names) (%sym ctx b "do binding name"))
             ((and (%proper-list-p b) (<= 1 (length b) 3))
              (push (first b) names)
-             (%sym ctx (first b) "do 绑定名")
+             (%sym ctx (first b) "do binding name")
              (%walk (second b) ctx (1+ depth))
              (%walk (third b) ctx (1+ depth)))
-            (t (%ferr ctx :binding "非法 do 绑定 ~S（应为符号或 (变量 [初值 [步进]])）"
+            (t (%ferr ctx :binding "invalid do binding ~S (expected a symbol or (var [init [step]]))"
                       (%clip-form b)))))
-    (when parallel (%dup-check ctx names "do 绑定名"))))
+    (when parallel (%dup-check ctx names "do binding name"))))
 
 (defun %prog-bindings (ctx bindings depth &optional (parallel t))
-  "prog/prog* 绑定：符号 或 (变量 [初值])。"
+  "prog/prog* bindings: a symbol or (var [init])."
   (unless (%proper-list-p bindings)
-    (%ferr ctx :binding "prog 绑定列表必须是真列表，实际 ~S" (%clip-form bindings))
+    (%ferr ctx :binding "prog binding list must be a proper list, got ~S" (%clip-form bindings))
     (return-from %prog-bindings nil))
   (let ((names nil))
     (dolist (b bindings)
-      (cond ((symbolp b) (push b names) (%sym ctx b "prog 绑定名"))
+      (cond ((symbolp b) (push b names) (%sym ctx b "prog binding name"))
             ((and (%proper-list-p b) (<= 1 (length b) 2))
              (push (first b) names)
-             (%sym ctx (first b) "prog 绑定名")
+             (%sym ctx (first b) "prog binding name")
              (%walk (second b) ctx (1+ depth)))
-            (t (%ferr ctx :binding "非法 prog 绑定 ~S" (%clip-form b)))))
-    (when parallel (%dup-check ctx names "prog 绑定名"))))
+            (t (%ferr ctx :binding "invalid prog binding ~S" (%clip-form b)))))
+    (when parallel (%dup-check ctx names "prog binding name"))))
 
 (defun %clause-list (ctx clauses what min-len)
   (unless (%proper-list-p clauses)
-    (%ferr ctx :binding "~A 必须是真列表，实际 ~S" what (%clip-form clauses))
+    (%ferr ctx :binding "~A must be a proper list, got ~S" what (%clip-form clauses))
     (return-from %clause-list nil))
   (dolist (c clauses)
     (unless (and (%proper-list-p c) (>= (length c) min-len))
-      (%ferr ctx :binding "~A 的每个子句必须是含 ≥~D 个元素的真列表：~S"
+      (%ferr ctx :binding "each clause of ~A must be a proper list with at least ~D elements: ~S"
              what min-len (%clip-form c)))))
 
 (defun %with-binding (ctx binding what min-len &optional (parity nil))
-  "with-* 宏的绑定列表：首元素是变量名，长度下限 min-len；
-parity 作用于 (长度 - min-len)，要求关键字/值成对。"
+  "Binding list of with-* macros: the first element is the variable name; minimum length min-len;
+parity applies to (length - min-len) and requires keyword/value pairs."
   (cond ((not (%proper-list-p binding))
-         (%ferr ctx :binding "~A 绑定必须是真列表，实际 ~S" what (%clip-form binding))
+         (%ferr ctx :binding "~A binding must be a proper list, got ~S" what (%clip-form binding))
          nil)
         ((< (length binding) min-len)
-         (%ferr ctx :binding "~A 绑定至少需要 ~D 个元素，实际 ~D" what min-len
+         (%ferr ctx :binding "~A binding requires at least ~D elements, got ~D" what min-len
                 (length binding))
          nil)
         ((and parity (not (funcall parity (- (length binding) min-len))))
-         (%ferr ctx :binding "~A 绑定的关键字/值必须成对：~S" what (%clip-form binding))
+         (%ferr ctx :binding "keyword/value entries in ~A binding must come in pairs: ~S" what (%clip-form binding))
          nil)
-        (t (%plain-sym ctx (first binding) (format nil "~A 绑定的变量名" what)))))
+        (t (%plain-sym ctx (first binding) (format nil "variable name of ~A binding" what)))))
 
-;;; ---- format 控制串 ----
+;;; ---- format control strings ----
 
 (defparameter +format-directives+ "ASDBOXREFG$CW%&|_IT<>*?[]{}();^~P")
 
 (defun %format-control (ctx control)
-  "只查高置信度两项：指令字符白名单 + 迭代/条件/大小写/对齐四类指令的配对平衡。
-前缀参数（数字 / v / V / # / '字符）与修饰符（: @）按语法跳过；双波浪号是字面波浪号；
-波浪号后接换行是续行。控制串非字面量时本检查不适用（调用方负责）。"
+  "Checks only two high-confidence items: the directive-character whitelist, plus pairing balance of the four directive families iteration/conditional/case/alignment.
+Prefix parameters (digits / v / V / # / 'char) and modifiers (: @) are skipped per the syntax; a double tilde is a literal tilde;
+a tilde followed by a newline is a continuation line. Not applicable when the control string is not a literal (the caller is responsible)."
   (let ((n (length control)) (i 0) (stack nil) (ok t))
     (labels ((bad (fmt &rest args) (setf ok nil) (apply #'%ferr ctx :shape fmt args)))
       (loop while (< i n) do
@@ -284,7 +284,7 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
             (incf i)
             (let ((j (1+ i)))
               (cond
-                ((>= j n) (bad "format 控制串以孤立的波浪号结尾") (setf i n))
+                ((>= j n) (bad "format control string ends with a lone tilde") (setf i n))
                 (t
                  (loop while (< j n) do
                    (let ((d (schar control j)))
@@ -296,7 +296,7 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
                  (loop while (and (< j n) (member (schar control j) '(#\: #\@)))
                        do (incf j))
                  (cond
-                   ((>= j n) (bad "format 指令在波浪号之后未完成") (setf i n))
+                   ((>= j n) (bad "format directive incomplete after the tilde") (setf i n))
                    (t
                     (let ((d (char-upcase (schar control j))))
                       (cond
@@ -308,7 +308,7 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
                                do (incf j))
                          (setf i j))
                         ((not (find d +format-directives+))
-                         (bad "format 未知指令字符 ~S" (schar control j))
+                         (bad "format unknown directive character ~S" (schar control j))
                          (setf i (1+ j)))
                         (t
                          (case d
@@ -316,24 +316,24 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
                            ((#\] #\} #\) #\>)
                             (let ((want (case d (#\] #\[) (#\} #\{) (#\) #\() (#\> #\<))))
                               (cond ((null stack)
-                                     (bad "format 多余的闭合指令 ~S" d))
+                                     (bad "format extraneous closing directive ~S" d))
                                     ((char/= (car stack) want)
-                                     (bad "format 闭合指令 ~S 与开启指令 ~S 不匹配"
+                                     (bad "format closing directive ~S does not match opening directive ~S"
                                           d (car stack)))
                                     (t (pop stack))))))
                          (setf i (1+ j))))))))))))
-      (when stack (bad "format 控制串有未闭合的迭代/条件/大小写/对齐指令"))
+      (when stack (bad "format control string has unclosed iteration/conditional/case/alignment directives"))
       ok)))
 
-;;; ---- 形式遍历 ----
+;;; ---- form walking ----
 
 (defun %place-safe (form ctx depth)
-  "位置语境入口：符号位置直接放行，其余按 place 走。"
+  "Entry point for place contexts: symbol places pass directly; everything else is walked as a place."
   (if (symbolp form) nil (%walk form ctx (1+ depth) t)))
 
 (defun %walk-body (forms ctx depth)
   (dolist (f forms)
-    ;; 体开头的 declare 是声明不是调用；文档串是字符串原子，自然跳过。
+    ;; A declare at the head of a body is a declaration, not a call; docstrings are string atoms and are skipped naturally.
     (unless (and (consp f) (eq (first f) 'declare))
       (%walk f ctx (1+ depth)))))
 
@@ -343,11 +343,11 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
   (decf (%fctx-budget ctx))
   (cond ((atom form) nil)
         ((not (%proper-list-p form))
-         (%ferr ctx :shape "代码位置出现点对，不能作为形式：~S" (%clip-form form)) nil)
+         (%ferr ctx :shape "dotted pair in code position cannot be a form: ~S" (%clip-form form)) nil)
         (t (%walk-list form ctx depth place-p))))
 
 (defun %walk-template (tpl ctx depth)
-  "反引号模板：unquote / unquote-splicing 的参数是形式，其余按模板结构下钻。"
+  "Backquote template: arguments of unquote / unquote-splicing are forms; everything else is descended into as template structure."
   (when (or (>= depth 200) (<= (%fctx-budget ctx) 0))
     (return-from %walk-template nil))
   (decf (%fctx-budget ctx))
@@ -369,7 +369,7 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
   (let ((op (first form)) (args (rest form)))
     (cond
       ((eq op 'quote) nil)
-      ;; 位置（place）语境里的 (setf 访问式) 只有一个参数，不是调用
+      ;; (setf accessor) in a place context takes a single argument and is not a call
       ((and place-p (eq op 'setf) (null (rest args)))
        (%walk (first args) ctx (1+ depth) t))
       ((eq op 'function)
@@ -382,18 +382,18 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
          (%walk op ctx (1+ depth)))
        (%walk-body args ctx depth))
       ((not (symbolp op))
-       (%ferr ctx :shape "运算符位置既不是符号也不是 lambda 形式：~S" (%clip-form op)))
-      ;; 反引号模板：SBCL 读成 (sb-int:quasiquote 模板)，LW 读时已展开成 bq 调用。
-      ;; 按符号名识别真正的 quasiquote 宏，跨实现一致地下钻模板。
+       (%ferr ctx :shape "operator position is neither a symbol nor a lambda form: ~S" (%clip-form op)))
+      ;; Backquote templates: SBCL reads them as (sb-int:quasiquote template); LW has already expanded them into a bq call at read time.
+      ;; Identify the real quasiquote macro by symbol name so template descent is consistent across implementations.
       ((and (macro-function op) (string-equal (symbol-name op) "QUASIQUOTE"))
        (when (%arity ctx op args 1 1) (%walk-template (first args) ctx (1+ depth))))
       (t (%walk-op op args ctx depth place-p)))))
 
 (defun %walk-args-tolerant (args ctx depth)
-  "未知运算符（普通函数调用 / 未加载的宏）的实参可能是数据而非代码，
-例如 (define-delimiter-table v (#\\Space #\\Tab ...)) 里的字符列表。
-只下钻「看起来是形式」的元素：car 为符号或 lambda 形式的真列表；其余放行。
-这样既不漏掉实参里真正的契约错（如 (my-fn (if 1 2 3 4))），也不把数据误判为调用。"
+  "Arguments of an unknown operator (ordinary function call / macro not yet loaded) may be data rather than code,
+e.g. the character list in (define-delimiter-table v (#\\Space #\\Tab ...)).
+Descend only into elements that look like forms: proper lists whose car is a symbol or a lambda form; let the rest pass.
+This neither misses real contract errors inside arguments (e.g. (my-fn (if 1 2 3 4))) nor misreads data as calls."
   (dolist (a args)
     (when (and (consp a) (%proper-list-p a))
       (let ((op (first a)))
@@ -409,25 +409,25 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
          (at (k) (%walk (nth k args) ctx (1+ depth)))
          (place (k) (%walk (nth k args) ctx (1+ depth) t)))
     (case op
-      ;; ---- 特殊形式（CL 标准 25 个，quote/function 在 %walk-list 处理）----
-      (block (when (chk 1 nil) (%plain-sym ctx (first args) "block 名") (body 1)))
+      ;; ---- special forms (the 25 in the CL standard; quote/function are handled in %walk-list)----
+      (block (when (chk 1 nil) (%plain-sym ctx (first args) "block name") (body 1)))
       (catch (when (chk 1 nil) (all)))
       (eval-when
         (when (chk 1 nil)
           (let ((sit (first args)))
             (cond ((not (%proper-list-p sit))
-                   (%ferr ctx :binding "eval-when situation 列表必须是真列表：~S"
+                   (%ferr ctx :binding "eval-when situation list must be a proper list: ~S"
                           (%clip-form sit)))
                   (t (dolist (s sit)
                        (unless (member s '(:compile-toplevel :load-toplevel :execute
                                            compile load eval))
-                         (%ferr ctx :shape "eval-when 非法 situation ~S" s))))))
+                         (%ferr ctx :shape "eval-when invalid situation ~S" s))))))
           (body 1)))
       ((flet labels)
        (when (chk 1 nil) (%fn-bindings ctx (first args) :ordinary depth) (body 1)))
       (go (when (chk 1 1)
             (unless (or (symbolp (first args)) (integerp (first args)))
-              (%ferr ctx :shape "go 标签必须是符号或整数：~S" (%clip-form (first args))))))
+              (%ferr ctx :shape "go tag must be a symbol or an integer: ~S" (%clip-form (first args))))))
       (if (when (chk 2 3) (all)))
       ((let let*)
        (when (chk 1 nil)
@@ -445,37 +445,37 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
       (progn (all))
       (progv (when (chk 2 nil) (all)))
       (return-from
-        (when (chk 1 2) (%plain-sym ctx (first args) "return-from 块名") (at 1)))
+        (when (chk 1 2) (%plain-sym ctx (first args) "return-from block name") (at 1)))
       (setq
         (let ((n (length args)))
-          (cond ((oddp n) (%ferr ctx :arity "SETQ 需要偶数个参数，实际 ~D 个" n))
+          (cond ((oddp n) (%ferr ctx :arity "SETQ requires an even number of arguments, got ~D" n))
                 (t (loop for tail on args by #'cddr do
                      (unless (symbolp (first tail))
-                       (%ferr ctx :shape "SETQ 目标必须是符号，实际 ~S"
+                       (%ferr ctx :shape "SETQ target must be a symbol, got ~S"
                               (%clip-form (first tail))))
                      (%walk (second tail) ctx (1+ depth)))))))
       (symbol-macrolet
         (when (chk 1 nil)
           (let ((bs (first args)))
             (cond ((not (%proper-list-p bs))
-                   (%ferr ctx :binding "symbol-macrolet 绑定必须是真列表：~S"
+                   (%ferr ctx :binding "symbol-macrolet bindings must be a proper list: ~S"
                           (%clip-form bs)))
                   (t (let ((names nil))
                        (dolist (b bs)
                          (cond ((and (%proper-list-p b) (= (length b) 2))
                                 (push (first b) names)
-                                (%plain-sym ctx (first b) "symbol-macrolet 名")
+                                (%plain-sym ctx (first b) "symbol-macrolet name")
                                 (%walk (second b) ctx (1+ depth)))
                                (t (%ferr ctx :binding
-                                         "symbol-macrolet 绑定必须是 (符号 展开式)：~S"
+                                         "symbol-macrolet binding must be (symbol expansion): ~S"
                                          (%clip-form b)))))
-                       (%dup-check ctx names "symbol-macrolet 名")))))
+                       (%dup-check ctx names "symbol-macrolet name")))))
           (body 1)))
       (tagbody (all))
       (the (when (chk 2 2) (at 1)))
       (throw (when (chk 2 2) (all)))
       (unwind-protect (when (chk 1 nil) (all)))
-      ;; ---- 定义类 ----
+      ;; ---- definitions ----
       (defun
         (when (chk 2 nil)
           (%fname ctx (first args))
@@ -483,13 +483,13 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
           (body 2)))
       (defmacro
         (when (chk 2 nil)
-          (%plain-sym ctx (first args) "宏名")
+          (%plain-sym ctx (first args) "macro name")
           (%ll ctx (second args) :macro)
           (body 2)))
       (lambda (when (chk 1 nil) (%ll ctx (first args) :ordinary) (body 1)))
       (deftype
         (when (chk 2 nil)
-          (%plain-sym ctx (first args) "类型名")
+          (%plain-sym ctx (first args) "type name")
           (%ll ctx (second args) :macro)
           (body 2)))
       (defgeneric
@@ -497,69 +497,69 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
       (defmethod
         (when (chk 2 nil)
           (%fname ctx (first args))
-          ;; 名字之后可有若干限定符（:before/:after/:around），其后第一个列表是 lambda 列表
+          ;; the name may be followed by qualifiers (:before/:after/:around); the first list after them is the lambda list
           (let ((tail (cdr args)) (ll nil) (rest nil))
             (loop while tail do
               (let ((e (car tail)))
                 (cond ((and (null ll) (consp e)) (setf ll e rest (cdr tail)))
                       (t (pop tail)))))
-            (cond ((null ll) (%ferr ctx :shape "defmethod 缺少 lambda 列表"))
+            (cond ((null ll) (%ferr ctx :shape "defmethod is missing its lambda list"))
                   (t (%ll ctx ll :generic) (%walk-body rest ctx depth))))))
       (define-modify-macro
         (when (chk 3 nil)
-          (%plain-sym ctx (first args) "宏名")
+          (%plain-sym ctx (first args) "macro name")
           (%ll ctx (second args) :macro)))
       ((defparameter defvar defconstant)
         (when (chk 1 3)
-          (%plain-sym ctx (first args) "变量名")
+          (%plain-sym ctx (first args) "variable name")
           (when (and (= (length args) 3) (not (stringp (third args))))
-            (%ferr ctx :shape "~A 的第三个参数（文档串）必须是字符串：~S"
+            (%ferr ctx :shape "third argument of ~A (the documentation string) must be a string: ~S"
                    op (%clip-form (third args))))
           (at 1)))
       (define-symbol-macro
-        (when (chk 2 2) (%plain-sym ctx (first args) "符号宏名") (at 1)))
+        (when (chk 2 2) (%plain-sym ctx (first args) "symbol macro name") (at 1)))
       (define-condition
         (when (chk 2 nil)
-          (%plain-sym ctx (first args) "条件名")
-          (%clause-list ctx (second args) "define-condition 父类型列表" 0)
+          (%plain-sym ctx (first args) "condition name")
+          (%clause-list ctx (second args) "define-condition parent type list" 0)
           (when (%proper-list-p (third args))
-            (%clause-list ctx (third args) "define-condition 槽列表" 0))))
+            (%clause-list ctx (third args) "define-condition slot list" 0))))
       (defclass
         (when (chk 3 nil)
-          (%plain-sym ctx (first args) "类名")
-          (%clause-list ctx (second args) "defclass 父类列表" 0)
-          (%clause-list ctx (third args) "defclass 槽列表" 0)))
+          (%plain-sym ctx (first args) "class name")
+          (%clause-list ctx (second args) "defclass superclass list" 0)
+          (%clause-list ctx (third args) "defclass slot list" 0)))
       (defstruct
         (when (chk 1 nil)
           (let ((nm (first args)))
             (unless (or (symbolp nm) (and (consp nm) (symbolp (first nm))))
-              (%ferr ctx :shape "defstruct 名必须是符号或 (符号 . 选项)：~S"
+              (%ferr ctx :shape "defstruct name must be a symbol or (symbol . options): ~S"
                      (%clip-form nm))))))
       (defpackage
         (when (chk 1 nil)
           (unless (or (symbolp (first args)) (stringp (first args)))
-            (%ferr ctx :shape "defpackage 名必须是符号或字符串：~S"
+            (%ferr ctx :shape "defpackage name must be a symbol or a string: ~S"
                    (%clip-form (first args))))))
       (in-package
         (when (chk 1 1)
           (unless (or (symbolp (first args)) (stringp (first args)))
-            (%ferr ctx :shape "in-package 名必须是符号或字符串：~S"
+            (%ferr ctx :shape "in-package name must be a symbol or a string: ~S"
                    (%clip-form (first args))))))
-      ;; ---- 条件 / 迭代 ----
+      ;; ---- conditionals / iteration ----
       ((when unless) (when (chk 1 nil) (all)))
       (cond
-        (%clause-list ctx args "cond 子句" 1)
+        (%clause-list ctx args "cond clause" 1)
         (dolist (c args)
           (when (%proper-list-p c) (%walk-body c ctx depth))))
       ((case ecase typecase etypecase)
         (when (chk 1 nil)
-          (%clause-list ctx (rest args) "case 子句" 1)
+          (%clause-list ctx (rest args) "case clause" 1)
           (at 0)
           (dolist (c (rest args))
             (when (%proper-list-p c) (%walk-body (rest c) ctx depth)))))
       ((ccase ctypecase)
         (when (chk 1 nil)
-          (%clause-list ctx (rest args) "case 子句" 1)
+          (%clause-list ctx (rest args) "case clause" 1)
           (place 0)
           (dolist (c (rest args))
             (when (%proper-list-p c) (%walk-body (rest c) ctx depth)))))
@@ -567,11 +567,11 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
         (when (chk 1 nil)
           (let ((b (first args)))
             (cond ((not (%proper-list-p b))
-                   (%ferr ctx :binding "~A 绑定必须是真列表：~S" op (%clip-form b)))
+                   (%ferr ctx :binding "~A binding must be a proper list: ~S" op (%clip-form b)))
                   ((not (<= 2 (length b) 3))
-                   (%ferr ctx :binding "~A 绑定必须是 (变量 序列/次数 [结果])：~S"
+                   (%ferr ctx :binding "~A binding must be (var sequence/count [result]): ~S"
                           op (%clip-form b)))
-                  (t (%plain-sym ctx (first b) (format nil "~A 变量" op))
+                  (t (%plain-sym ctx (first b) (format nil "~A variable" op))
                      (%walk (second b) ctx (1+ depth))
                      (%walk (third b) ctx (1+ depth)))))
           (body 1)))
@@ -580,19 +580,19 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
           (%do-bindings ctx (first args) depth (eq op 'do))
           (let ((end (second args)))
             (cond ((not (%proper-list-p end))
-                   (%ferr ctx :binding "do 结束测试必须是真列表：~S" (%clip-form end)))
-                  ((null end) (%ferr ctx :binding "do 结束测试不能为空"))
+                   (%ferr ctx :binding "do end-test must be a proper list: ~S" (%clip-form end)))
+                  ((null end) (%ferr ctx :binding "do end-test cannot be empty"))
                   (t (%walk-body end ctx depth))))
           (body 2)))
-      (loop nil) ; loop 有自己的语法，本层不下钻（宁漏不假）
-      ;; ---- 多值 ----
+      (loop nil) ; loop has its own syntax; this layer does not descend into it (prefer false negatives over false positives)
+      ;; ---- multiple values ----
       (multiple-value-bind
         (when (chk 2 nil)
-          (%var-list ctx (first args) "multiple-value-bind 变量列表")
+          (%var-list ctx (first args) "multiple-value-bind variable list")
           (at 1) (body 2)))
       (multiple-value-setq
         (when (chk 2 2)
-          (%var-list ctx (first args) "multiple-value-setq 变量列表")
+          (%var-list ctx (first args) "multiple-value-setq variable list")
           (at 1)))
       (multiple-value-list (when (chk 1 1) (all)))
       (prog1 (when (chk 1 nil) (all)))
@@ -604,11 +604,11 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
         (when (chk 2 nil)
           (%ll ctx (first args) :macro)
           (at 1) (body 2)))
-      ;; ---- 赋值 / 修改宏 ----
+      ;; ---- assignment / modify macros ----
       ((setf psetf)
         (let ((n (length args)))
           (cond ((or (zerop n) (oddp n))
-                 (%ferr ctx :arity "~A 需要偶数个（≥2）参数，实际 ~D 个" op n))
+                 (%ferr ctx :arity "~A requires an even number (>=2) of arguments, got ~D" op n))
                 (t (loop for tail on args by #'cddr do
                      (%place-safe (first tail) ctx depth)
                      (%walk (second tail) ctx (1+ depth)))))))
@@ -627,7 +627,7 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
         (when (chk 1 nil)
           (at 0)
           (when (and (second args) (not (%proper-list-p (second args))))
-            (%ferr ctx :binding "assert 的 place 列表必须是真列表：~S"
+            (%ferr ctx :binding "assert place list must be a proper list: ~S"
                    (%clip-form (second args))))
           (when (%proper-list-p (second args))
             (dolist (p (second args)) (%place-safe p ctx depth)))
@@ -636,9 +636,9 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
         (when (chk 2 3)
           (place 0)
           (when (and (= (length args) 3) (not (stringp (third args))))
-            (%ferr ctx :shape "check-type 的第三个参数（说明串）必须是字符串：~S"
+            (%ferr ctx :shape "third argument of check-type (the description string) must be a string: ~S"
                    (%clip-form (third args))))))
-      ;; ---- with-* 家族 ----
+      ;; ---- with-* family ----
       (with-open-file
         (when (chk 1 nil)
           (when (%with-binding ctx (first args) "with-open-file" 2 #'evenp)
@@ -656,7 +656,7 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
           (body 1)))
       (with-output-to-string
         (when (chk 1 nil)
-          ;; (var) 或 (var 串 {关键字 值}*)：长度 1，或长度 ≥2 且 (长度-2) 为偶数
+          ;; (var) or (var string {keyword value}*): length 1, or length >=2 with (length-2) even
           (when (%with-binding ctx (first args) "with-output-to-string" 1
                                (lambda (k) (or (zerop k) (oddp k))))
             (%walk-body (first args) ctx depth))
@@ -683,40 +683,40 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
           (body 1)))
       ((with-slots with-accessors)
         (when (chk 2 nil)
-          (%clause-list ctx (first args) (format nil "~A 槽列表" op) 0)
+          (%clause-list ctx (first args) (format nil "~A slot list" op) 0)
           (at 1) (body 2)))
       (with-standard-io-syntax (all))
       (with-condition-restarts (when (chk 2 nil) (all)))
-      ;; ---- 条件系统 ----
+      ;; ---- condition system ----
       (handler-case
         (when (chk 1 nil)
           (at 0)
-          (%clause-list ctx (rest args) "handler-case 子句" 1)
+          (%clause-list ctx (rest args) "handler-case clause" 1)
           (dolist (c (rest args))
             (when (%proper-list-p c)
               (let ((ll (second c)))
                 (unless (or (null ll) (and (%proper-list-p ll) (<= (length ll) 1)))
-                  (%ferr ctx :binding "handler-case 子句的变量列表至多一个变量：~S"
+                  (%ferr ctx :binding "handler-case clause variable list allows at most one variable: ~S"
                          (%clip-form ll))))
               (%walk-body (cddr c) ctx depth)))))
       (handler-bind
         (when (chk 1 nil)
           (at 0)
-          (%clause-list ctx (rest args) "handler-bind 子句" 2)
+          (%clause-list ctx (rest args) "handler-bind clause" 2)
           (dolist (c (rest args))
             (when (%proper-list-p c) (%walk (second c) ctx (1+ depth))))))
       (restart-case
         (when (chk 1 nil)
           (at 0)
-          (%clause-list ctx (rest args) "restart-case 子句" 1)
+          (%clause-list ctx (rest args) "restart-case clause" 1)
           (dolist (c (rest args))
             (when (%proper-list-p c)
-              (%plain-sym ctx (first c) "restart 名")
+              (%plain-sym ctx (first c) "restart name")
               (unless (%proper-list-p (second c))
-                (%ferr ctx :binding "restart-case 子句的变量列表必须是真列表：~S"
+                (%ferr ctx :binding "restart-case clause variable list must be a proper list: ~S"
                        (%clip-form (second c))))
-              ;; 变量列表之后是 :interactive/:report/:test 关键字+值与体，
-              ;; 关键字是原子自然跳过，值（lambda/字符串）按形式走。
+              ;; after the variable list come :interactive/:report/:test keyword+value pairs and the body;
+              ;; keywords are atoms and are skipped naturally; values (lambda/string) are walked as forms.
               (%walk-body (cddr c) ctx depth)))))
       (ignore-errors (all))
       ;; ---- format ----
@@ -725,19 +725,19 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
           (at 0)
           (when (stringp (second args)) (%format-control ctx (second args)))
           (%walk-body (nthcdr 2 args) ctx depth)))
-      ;; ---- 声明标记 / 未知 ----
+      ;; ---- declaration markers / unknown ----
       ((declare proclaim declaim) nil)
       (otherwise
        (cond ((or (macro-function op) (special-operator-p op)) nil)
              ((%fctx-descend ctx) (%walk-args-tolerant args ctx depth))
              (t nil))))))
 
-;;; ---- 读入顶层形式（沙箱 + 失败重同步）----
+;;; ---- reading top-level forms (sandbox + resync on failure)----
 
 (defparameter *forms-scratch-seq* 0)
 
 (defun %skip-trivia (text i n)
-  "跳过空白 / 行注释 / 嵌套块注释，返回下一个实质字符偏移。"
+  "Skip whitespace / line comments / nested block comments; return the offset of the next substantive character."
   (let ((i i))
     (loop while (< i n) do
       (let ((c (schar text i)))
@@ -761,7 +761,7 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
     i))
 
 (defun %matching-close (events open-idx)
-  "在括号事件表里找 open-idx 处开括号的匹配闭括号偏移；找不到返回 NIL。"
+  "Find in the paren event table the closing-paren offset matching the opener at open-idx; return NIL if not found."
   (let ((depth 0) (started nil))
     (dolist (e events)
       (let ((idx (second e)))
@@ -775,10 +775,10 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
     nil))
 
 (defun %read-top-forms (text ctx)
-  "用宿主 reader 逐个读入顶层形式并走契约。返回跳过的形式数。
-读入失败时用第一层的括号事件精确重同步到本形式之后，继续检查后续形式，
-因此本层也能给出完整错误列表（宿主 reader 本身停在第一个错误）。
-含 #. 的形式因 *read-eval* NIL 被拒：跳过而非报错（不执行被检文本）。"
+  "Read top-level forms one by one with the host reader and check their contracts. Returns the number of skipped forms.
+On a read failure, use layer 1's paren events to resync precisely past the current form and keep checking subsequent forms,
+so this layer still produces a complete error list (the host reader itself stops at the first error).
+Forms containing #. are rejected because *read-eval* is NIL: skipped rather than reported (the checked text is never executed)."
   (let* ((seq (incf *forms-scratch-seq*))
          (pkg (make-package (format nil "CL-PAREN-FIX-FORMS-~D" seq)
                             :use '("COMMON-LISP")))
@@ -813,7 +813,7 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
                          ((or (search "READ-EVAL" (string-upcase msg))
                               (and span (search "#." span)))
                           (incf skipped))
-                         (t (%ferr ctx :read "宿主 reader 读入失败：~A"
+                         (t (%ferr ctx :read "host reader failed to read: ~A"
                                    (%clip-msg msg))))
                        (file-position s resume)))
                     ((eq form eof) (return))
@@ -821,30 +821,30 @@ parity 作用于 (长度 - min-len)，要求关键字/值成对。"
           skipped)
       (ignore-errors (delete-package pkg)))))
 
-;;; ---- 对外接口 ----
+;;; ---- public interface ----
 
 (defun scan-forms (text &key (descend-unknown t))
-  "第三层（opt-in）：形式语法契约检查。返回 (values errors skipped)。
-errors = ((kind index detail) ...)，index 为出错顶层形式的 0 基起始偏移，
-detail 为中文说明；kind ∈ :read :arity :lambda-list :binding :shape。
-skipped = 因 #. 读时求值被沙箱拒绝而跳过的顶层形式数。无错时 errors=NIL。
+  "Layer 3 (opt-in): form-syntax contract checks. Returns (values errors skipped).
+errors = ((kind index detail) ...); index is the 0-based start offset of the offending
+top-level form, detail is a human-readable description; kind is one of :read :arity :lambda-list :binding :shape.
+skipped = number of top-level forms skipped because #. read-time evaluation was rejected by the sandbox. errors=NIL when there are no errors.
 
-检查内容：特殊形式与标准宏的参数个数、lambda 列表合法性（形状/关键字顺序/
-重名/不可绑定符号）、let/flet/do/prog 等绑定形状、case/cond/handler-case 子句形状、
-defun/defclass/defpackage 等名字形状、setq/setf 目标与配对、format 控制串指令
-白名单与配对平衡。
+Checks: argument counts of special forms and standard macros; lambda list validity
+(shape / keyword order / duplicate names / non-bindable symbols); binding shapes of let/flet/do/prog etc.; clause shapes of case/cond/handler-case;
+name shapes of defun/defclass/defpackage etc.; setq/setf targets and pairing;
+format control string directive whitelist and pairing balance.
 
-与前两层的关系：完全独立，不改 scan / scan-syntax / fix-text 的任何语义。
-本层用宿主 reader 读入形式，故依赖环境态（包是否存在、宏是否已加载、*readtable*），
-这是它与零环境态的第二层的本质区别，也是它必须 opt-in 的原因。
-安全措施：*read-eval* 绑 NIL（绝不执行被检文本里的 #.），读入用一次性 scratch 包
-（不污染用户当前包）；不做 macroexpand（避免吞错与 lambda 无限再展开）；
-已加载的宏与未知特殊形式不下钻，普通函数调用的实参只下钻「形如调用」的元素
-（car 是符号或 lambda 形式的列表），字符列表等数据实参一律放行；
-深度上限 200、节点预算 200000。
-已知边界：loop 不下钻；#+/#- 只查被选中分支；defclass/defstruct/defpackage 的
-选项列表不下钻；反引号模板在 SBCL 下钻、在 LW 读时已展开。
-调用方应先用 scan / scan-syntax 确认前两层干净——不平衡文本读入必然失败。"
+Relationship to the first two layers: fully independent; changes none of the semantics of scan / scan-syntax / fix-text.
+This layer reads forms with the host reader, so it depends on environment state (whether packages exist, whether macros are loaded, *readtable*) --
+the essential difference from the zero-environment-state layer 2, and the reason it must be opt-in.
+Safety measures: *read-eval* bound to NIL (never executes #. in the checked text);
+reading uses a one-shot scratch package (no pollution of the user's current package); no macroexpand (avoids swallowing errors and infinite re-expansion of lambda);
+loaded macros and unknown special forms are not descended into; arguments of ordinary function calls are descended into only for call-like elements
+(lists whose car is a symbol or a lambda form); data arguments such as character lists always pass;
+depth cap 200, node budget 200000.
+Known boundaries: loop is not descended into; #+/#- checks only the selected branch;
+option lists of defclass/defstruct/defpackage are not descended into; backquote templates are descended into on SBCL but already expanded at read time on LW.
+Callers should first confirm with scan / scan-syntax that the first two layers are clean -- unbalanced text will inevitably fail to read."
   (let ((ctx (make-%fctx :descend descend-unknown)))
     (let ((skipped (%read-top-forms text ctx)))
       (values (nreverse (%fctx-errors ctx)) skipped))))

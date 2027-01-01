@@ -1,19 +1,19 @@
-;;;; syntax.lisp — 确定性「读语法」检查层（点上下文 / #n= #n# 标签）。
-;;;; 与 scan.lisp 同源词法状态机，但额外做 token 级校验。
-;;;; 零依赖、零环境态：不碰 *readtable* / *package* / *features* / *read-eval*，
-;;;; 因此免疫热镜像读宏污染，也不会因「包未加载」产生假阳性。
-;;;; 职责边界：只报读语法错，不报括号平衡（那是 %scan），不做修复，不查形式语法
-;;;; （defun/if/let/loop/format 的参数合法性属编译器职责，reader 本身也查不了）。
+;;;; syntax.lisp — deterministic read-syntax checking layer (dot context / #n= #n# labels).
+;;;; Same lexical state machine as scan.lisp, plus token-level validation.
+;;;; Zero dependencies, zero environment state: never touches *readtable* / *package* / *features* / *read-eval*,
+;;;; so it is immune to reader-macro pollution in hot images and produces no false positives from "package not loaded".
+;;;; Responsibility boundary: reports read-syntax errors only, not paren balance (that is %scan), no repairs, no form-syntax checks
+;;;; (argument validity of defun/if/let/loop/format is the compiler's job; the reader itself cannot check it either).
 (in-package #:cl-paren-fix)
 
-;;; declaim 的作用域是编译单元，compile-file 不跨文件继承，故本文件重申表类型与 inline。
+;;; declaim scope is the compilation unit; compile-file does not inherit across files, so this file redeclares the table type and inline.
 (declaim (type (simple-array fixnum 1) *delim-table*)
          (inline %delimiter-p))
 
 (defun %token-end (text i n)
-  "从 i 起扫到 token 结束，返回结束偏移（不含）。处理 \\ 单转义与 |...| 多转义段。
-定界符判定＝查表（空白 / 前缀宏 ' ` , / 括号 / 引号 / 分号 / # / | / \\）；
-| 与 \\ 在 cond 里先于该判定处理。#\. 是构成字符（1.5 / foo.bar 不是点标记），不在表内。"
+  "Scan from i to the end of the token; return the end offset (exclusive). Handles \\ single escapes and |...| multiple-escape sections.
+Delimiter check = table lookup (whitespace / prefix macros ' ` , / parens / quote / semicolon / # / | / \\);
+| and \\ are handled in the cond before that check. #\. is a constituent character (1.5 / foo.bar are not dot markers) and is not in the table."
   (declare (optimize (speed 3) (safety 1)) (type string text) (type fixnum i n))
   (let ((j i))
     (declare (type fixnum j))
@@ -33,21 +33,21 @@
     j))
 
 (defun %scan-syntax (text)
-  "返回读语法错误列表 ((kind . index) ...)，kind ∈ :dot :label；无错返回 NIL。
-:dot  = 点上下文非法（顶层孤立点 / 一层多点 / 点前无元素 / 点后无元素 / 点后多元素 /
-        #(...) 向量内出现点对）；
-:label = #n# 引用了未定义的 #n= 标签（标签按顶层形式作用域，形式结束即失效）。
-不检查括号平衡与字符串/注释闭合——那些由 %scan 负责，本层不重复报。
-已知边界：#nA(...) 数组按普通列表处理（不查点对与秩/维数）；#+/#- 未选分支照常扫描；
-包存在性、#S 结构、循环结构解析依赖环境态，本层一律不查。"
+  "Return a read-syntax error list ((kind . index) ...), kind ∈ :dot :label; NIL when there are no errors.
+:dot  = illegal dot context (stray dot at top level / multiple dots in one level / no element before the dot / no element after the dot / multiple elements after the dot /
+        dotted pair inside a #(...) vector);
+:label = #n# references an undefined #n= label (labels are scoped to the top-level form and expire when the form ends).
+Does not check paren balance or string/comment closure — %scan handles those; this layer does not report them again.
+Known limits: #nA(...) arrays are treated as ordinary lists (no dotted-pair or rank/dimension checks); #+/#- unselected branches are scanned as usual;
+package existence, #S structures, and circular-structure resolution depend on environment state; this layer checks none of them."
   (declare (optimize (speed 3) (safety 1)) (type string text))
   (let ((n (length text)) (i 0) (state 0) (cdepth 0)
         (stack nil) (labels nil) (errors nil))
     (declare (type fixnum n i state cdepth) (type list stack labels errors))
     (labels ((push-err (kind idx) (push (cons kind idx) errors))
            (element (idx)
-             ;; 一个完整元素结束：计入所在层；若已在顶层则该形式读完，标签作用域结束。
-             ;; :bad = 本层已报过错，后续连带现象不再重复报（一层一条，便于定位）。
+             ;; A complete element ended: count it in its enclosing level; if already at top level, the form is fully read and the label scope ends.
+             ;; :bad = this level already reported an error; do not report follow-on symptoms again (one error per level, easier to locate).
              (if stack
                  (let ((cell (car stack)))
                    (cond ((eq (cdr cell) :bad))
@@ -74,7 +74,7 @@
         (let ((c (schar text i)))
           (cond
             ((= state 0)
-             ;; 状态分派用字符键：同料实测 LW 880ms vs 查表 1028ms，SBCL 511 vs 522（噪声内）。
+             ;; State dispatch uses character keys: same-corpus benchmarks LW 880ms vs table 1028ms, SBCL 511 vs 522 (within noise).
              (case c
                (#\; (setf state 1) (incf i))
                (#\#
@@ -93,9 +93,9 @@
                                      do (incf i))
                                (incf i)))
                          (element i))
-                        ;; #. 读时求值：本层不检查其内容，跳过标记本身避免把 '.' 误判为点标记
+                        ;; #. read-time evaluation: this layer does not check its contents; skip the marker itself so '.' is not mistaken for a dot marker
                         ((char= d #\.) (incf i 2))
-                        ;; #(...) 向量：不允许点对，故该层初始即「禁止点」状态
+                        ;; #(...) vector: dotted pairs are not allowed, so this level starts in the "dots forbidden" state
                         ((char= d #\() (open-level :vec) (incf i 2))
                         (t
                          (let ((j (1+ i)))
@@ -119,7 +119,7 @@
                (#\| (setf state 4) (incf i))
                (#\( (open-level) (incf i))
                (#\) (close-level i) (incf i))
-               ;; 空白与前缀宏 ' ` , 同类：跳过，前缀宏自身不算元素，其后的形式才算
+               ;; Whitespace and prefix macros ' ` , are treated alike: skip; the prefix macro itself is not an element, only the form after it counts
                ((#\Space #\Tab #\Newline #\Return #\Page #\Linefeed #\' #\` #\,)
                 (incf i))
                (t
@@ -150,8 +150,8 @@
       (nreverse errors))))
 
 (defun scan-syntax (text)
-  "扫描 CL 源码的读语法错误（点上下文 / #n= #n# 标签），返回 ((kind . index) ...)。
-kind ∈ :dot :label，index 为 0 基字符偏移。与 scan 互补：scan 管括号/字符串/注释闭合，
-本函数管 token 级读语法。二者均不查形式语法（特殊形式参数个数、绑定形状等）。
-纯词法、零环境态，结果确定可复现；不做任何修复。"
+  "Scan CL source for read-syntax errors (dot context / #n= #n# labels); return ((kind . index) ...).
+kind ∈ :dot :label; index is a 0-based character offset. Complements scan: scan handles paren/string/comment closure,
+this function handles token-level read syntax. Neither checks form syntax (special-form argument counts, binding shapes, etc.).
+Purely lexical, zero environment state; results are deterministic and reproducible; no repairs are made."
   (%scan-syntax text))
